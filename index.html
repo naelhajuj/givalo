@@ -3483,6 +3483,63 @@
     var directCampaignId = urlParams.get('c');
     if (directCampaignId) setTimeout(function(){ openCampaignDetail(directCampaignId); }, 800);
 
+    // ===== HANDLE FIREBASE EMAIL ACTIONS (verify + reset password) =====
+    var fbMode    = urlParams.get('mode');
+    var fbOobCode = urlParams.get('oobCode');
+
+    if (fbMode === 'verifyEmail' && fbOobCode) {
+      // تأكيد البريد الإلكتروني
+      auth.applyActionCode(fbOobCode)
+        .then(function() {
+          // تنظيف الرابط من الـ parameters
+          window.history.replaceState({}, document.title, window.location.pathname);
+          showToast('✅ تم تأكيد بريدك الإلكتروني بنجاح! يمكنك تسجيل الدخول الآن');
+          setTimeout(function() { openModal('loginModal'); }, 1800);
+        })
+        .catch(function(e) {
+          window.history.replaceState({}, document.title, window.location.pathname);
+          if (e.code === 'auth/invalid-action-code') {
+            showToast('⚠️ الرابط منتهي الصلاحية أو تم استخدامه مسبقاً');
+          } else {
+            showToast('⚠️ حدث خطأ: ' + e.message);
+          }
+          setTimeout(function() { openModal('loginModal'); }, 2000);
+        });
+    }
+
+    if (fbMode === 'resetPassword' && fbOobCode) {
+      // إعادة تعيين كلمة المرور داخل الموقع مباشرة
+      window.history.replaceState({}, document.title, window.location.pathname);
+      // فتح نافذة تغيير كلمة المرور المدمجة
+      setTimeout(function() {
+        var newPass = prompt('🔐 أدخل كلمة المرور الجديدة (6 أحرف على الأقل):');
+        if (!newPass || newPass.length < 6) {
+          showToast('⚠️ كلمة المرور قصيرة جداً — يجب أن تكون 6 أحرف على الأقل');
+          return;
+        }
+        var confirmPass = prompt('🔐 أعد إدخال كلمة المرور للتأكيد:');
+        if (newPass !== confirmPass) {
+          showToast('⚠️ كلمتا المرور غير متطابقتين، حاول مجدداً');
+          return;
+        }
+        auth.confirmPasswordReset(fbOobCode, newPass)
+          .then(function() {
+            showToast('✅ تم تغيير كلمة المرور بنجاح! سجّل دخولك الآن');
+            setTimeout(function() { openModal('loginModal'); }, 1500);
+          })
+          .catch(function(e) {
+            if (e.code === 'auth/invalid-action-code') {
+              showToast('⚠️ الرابط منتهي الصلاحية، اطلب رابطاً جديداً');
+            } else if (e.code === 'auth/weak-password') {
+              showToast('⚠️ كلمة المرور ضعيفة، استخدم أحرفاً وأرقاماً');
+            } else {
+              showToast('⚠️ حدث خطأ: ' + e.message);
+            }
+            setTimeout(function() { openModal('resetModal'); }, 2000);
+          });
+      }, 500);
+    }
+
     auth.onAuthStateChanged(function(fu) {
       if (fu) {
         var name = fu.displayName || fu.email.split('@')[0];

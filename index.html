@@ -1,0 +1,3544 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Givalo v8 — Firebase Auth</title>
+<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;900&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+
+<!-- ===== FIREBASE SDK (compat) ===== -->
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
+<script>
+  var ADMIN_EMAIL = "naelhajouj@gmail.com";
+
+  firebase.initializeApp({
+    apiKey:            "AIzaSyCYH_Ia_nawmExlLGP2ogyZtzRTHeQgadE",
+    authDomain:        "givalo-8d64f.firebaseapp.com",
+    projectId:         "givalo-8d64f",
+    storageBucket:     "givalo-8d64f.firebasestorage.app",
+    messagingSenderId: "748132380379",
+    appId:             "1:748132380379:web:77b238350309330f5b26fe"
+  });
+
+  var auth = firebase.auth();
+  var db   = firebase.firestore();
+  var googleProvider = new firebase.auth.GoogleAuthProvider();
+  googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+  // ===== PHASE 1: FIRESTORE HELPERS =====
+
+  // Save/update user document on login — never overwrites personal settings
+  function saveUserToFirestore(firebaseUser) {
+    var userRef = db.collection('users').doc(firebaseUser.uid);
+    // Only update auth-related fields; personal fields (phone, defaultWallet, bio) are preserved via merge
+    return userRef.set({
+      uid:         firebaseUser.uid,
+      name:        firebaseUser.displayName || firebaseUser.email.split('@')[0],
+      email:       firebaseUser.email,
+      photoURL:    firebaseUser.photoURL || null,
+      isAdmin:     firebaseUser.email === ADMIN_EMAIL,
+      lastLogin:   firebase.firestore.FieldValue.serverTimestamp()
+      // NOTE: phone, defaultWallet, bio are NOT included here — they are only written by saveUserSettings()
+      // This ensures personal data is never shared or overwritten between accounts
+    }, { merge: true });
+  }
+
+  // Save new campaign to Firestore (called from wizardSubmit)
+  function saveCampaignToFirestore(data, userId, userEmail, userName) {
+    return db.collection('campaigns').add({
+      title:        data.title,
+      category:     data.category,
+      goal:         Number(data.goal),
+      description:  data.description,
+      duration:     Number(data.duration),
+      phone:        data.phone,
+      wallet:       data.wallet,
+      contactEmail: data.email,
+      imageBase64:  data.imageBase64 || null,
+      ownerId:      userId,
+      ownerEmail:   userEmail,
+      ownerName:    userName,
+      status:       'pending',
+      raised:       0,
+      donors:       0,
+      views:        0,
+      createdAt:    firebase.firestore.FieldValue.serverTimestamp(),
+      updatedAt:    firebase.firestore.FieldValue.serverTimestamp()
+    });
+  }
+
+  // Admin: update campaign status
+  function updateCampaignStatus(campaignId, status, adminNote) {
+    return db.collection('campaigns').doc(campaignId).update({
+      status:     status,
+      adminNote:  adminNote || '',
+      reviewedAt: firebase.firestore.FieldValue.serverTimestamp(),
+      updatedAt:  firebase.firestore.FieldValue.serverTimestamp()
+    });
+  }
+
+  // Load all campaigns for admin panel (real-time)
+  var _adminUnsubscribe = null;
+  // Load current user's campaigns (real-time)
+  var _userCampaignsUnsubscribe = null;
+  function firebaseLoginGoogle() {
+    auth.signInWithPopup(googleProvider)
+      .then(function(result) {
+        saveUserToFirestore(result.user).catch(function(e){ console.warn('Firestore save error:', e); });
+        closeModal('loginModal');
+        showToast('تم تسجيل الدخول بنجاح عبر Google');
+      })
+      .catch(function(e) {
+        if (e.code !== 'auth/popup-closed-by-user') showToast('خطأ: ' + e.message);
+      });
+  }
+
+  // ===== LOGIN: تسجيل الدخول بالبريد =====
+  function firebaseLoginEmail(email, pass) {
+    auth.signInWithEmailAndPassword(email, pass)
+      .then(function(result) {
+        var user = result.user;
+        // ❌ منع الدخول إذا لم يتم تأكيد البريد
+        if (!user.emailVerified) {
+          auth.signOut();
+          showVerificationPending(email);
+          return;
+        }
+        saveUserToFirestore(user).catch(function(e){ console.warn('Firestore save error:', e); });
+        closeModal('loginModal');
+        showToast('مرحباً بعودتك! 👋');
+      })
+      .catch(function(e) {
+        var msgs = {
+          'auth/user-not-found':    'لا يوجد حساب بهذا البريد. هل تريد إنشاء حساب جديد؟',
+          'auth/wrong-password':    'كلمة المرور غير صحيحة',
+          'auth/invalid-credential':'البريد الإلكتروني أو كلمة المرور غير صحيحة',
+          'auth/too-many-requests': 'محاولات كثيرة، حاول بعد قليل',
+          'auth/invalid-email':     'صيغة البريد الإلكتروني غير صحيحة'
+        };
+        showToast('⚠️ ' + (msgs[e.code] || e.message));
+      });
+  }
+
+  // ===== REGISTER: إنشاء حساب جديد =====
+  function firebaseRegister(username, name, email, pass) {
+    // تحقق من تفرد اسم المستخدم أولاً
+    db.collection('users').where('username', '==', username.toLowerCase()).get()
+      .then(function(snap) {
+        if (!snap.empty) {
+          showToast('⚠️ اسم المستخدم @' + username + ' محجوز مسبقاً، اختر اسماً آخر');
+          var el = document.getElementById('regUsername');
+          if (el) { el.classList.add('error'); }
+          var errEl = document.getElementById('regUsernameErr');
+          if (errEl) { errEl.textContent = 'اسم المستخدم محجوز، اختر اسماً آخر'; errEl.classList.add('show'); }
+          return;
+        }
+        // إنشاء الحساب
+        return auth.createUserWithEmailAndPassword(email, pass)
+          .then(function(cred) {
+            var user = cred.user;
+            // تحديث الاسم في Firebase Auth
+            return user.updateProfile({ displayName: name }).then(function() {
+              // إنشاء مستند users/{uid} في Firestore
+              return db.collection('users').doc(user.uid).set({
+                uid:           user.uid,
+                username:      username.toLowerCase(),
+                name:          name,
+                email:         email,
+                photoURL:      null,
+                isAdmin:       email === ADMIN_EMAIL,
+                emailVerified: false,
+                phone:         '',
+                defaultWallet: '',
+                bio:           '',
+                createdAt:     firebase.firestore.FieldValue.serverTimestamp(),
+                lastLogin:     firebase.firestore.FieldValue.serverTimestamp()
+              });
+            }).then(function() {
+              // إرسال بريد التحقق
+              return user.sendEmailVerification();
+            }).then(function() {
+              auth.signOut(); // تسجيل خروج مؤقت حتى يتم التحقق
+              closeModal('registerModal');
+              showVerificationSent(email);
+            });
+          })
+          .catch(function(e) {
+            var msgs = {
+              'auth/email-already-in-use': 'هذا البريد الإلكتروني مسجّل مسبقاً',
+              'auth/invalid-email':        'صيغة البريد الإلكتروني غير صحيحة',
+              'auth/weak-password':        'كلمة المرور ضعيفة — استخدم 6 أحرف أو أكثر'
+            };
+            showToast('⚠️ ' + (msgs[e.code] || e.message));
+          });
+      })
+      .catch(function(e) { showToast('⚠️ خطأ في الاتصال: ' + e.message); });
+  }
+
+  // ===== PASSWORD RESET: نسيت كلمة المرور =====
+  function firebaseResetPassword(email) {
+    auth.sendPasswordResetEmail(email)
+      .then(function() {
+        closeModal('resetModal');
+        showToast('📧 تم إرسال رابط إعادة تعيين كلمة المرور إلى ' + email);
+        // عرض شاشة تأكيد
+        showResetEmailSent(email);
+      })
+      .catch(function(e) {
+        var msgs = {
+          'auth/user-not-found':  'لا يوجد حساب مرتبط بهذا البريد الإلكتروني',
+          'auth/invalid-email':   'صيغة البريد الإلكتروني غير صحيحة',
+          'auth/too-many-requests': 'محاولات كثيرة، حاول بعد قليل'
+        };
+        showToast('⚠️ ' + (msgs[e.code] || e.message));
+      });
+  }
+
+  function firebaseSignOut() {
+    auth.signOut();
+  }
+
+  // ===== تحقق من تفرد اسم المستخدم في الوقت الفعلي =====
+  var _usernameCheckTimer = null;
+  function checkUsernameAvailability(val) {
+    var statusEl = document.getElementById('usernameStatus');
+    if (!statusEl) return;
+    clearTimeout(_usernameCheckTimer);
+    val = val.trim().toLowerCase();
+    if (!val || val.length < 3) {
+      statusEl.textContent = '';
+      return;
+    }
+    if (!/^[a-z0-9_]+$/.test(val)) {
+      statusEl.textContent = '⚠️ أحرف إنجليزية وأرقام و _ فقط';
+      statusEl.style.color = 'var(--red)';
+      return;
+    }
+    statusEl.textContent = '⏳ جارٍ التحقق...';
+    statusEl.style.color = 'var(--gray)';
+    _usernameCheckTimer = setTimeout(function() {
+      db.collection('users').where('username', '==', val).get()
+        .then(function(snap) {
+          if (snap.empty) {
+            statusEl.textContent = '✅ متاح!';
+            statusEl.style.color = 'var(--green)';
+          } else {
+            statusEl.textContent = '❌ محجوز، جرّب اسماً آخر';
+            statusEl.style.color = 'var(--red)';
+          }
+        }).catch(function() { statusEl.textContent = ''; });
+    }, 600);
+  }
+</script>
+<style>
+  :root {
+    --green: #00C896;
+    --green-dark: #00A87E;
+    --green-glow: rgba(0,200,150,0.15);
+    --navy: #0D1B2A;
+    --navy-mid: #132236;
+    --navy-light: #1A3050;
+    --white: #FFFFFF;
+    --gray: #B0BEC5;
+    --gray-light: #E8F0F7;
+    --gold: #FFB830;
+    --red: #FF4B4B;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: 'Cairo', sans-serif; background: var(--navy); color: var(--white); overflow-x: hidden; }
+
+  /* NAV */
+  nav {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 20px 40px; position: fixed; top: 0; left: 0; right: 0;
+    z-index: 100; background: rgba(13,27,42,0.95); backdrop-filter: blur(12px);
+    border-bottom: 1px solid rgba(0,200,150,0.1);
+  }
+  .logo { font-size: 28px; font-weight: 900; letter-spacing: -1px; }
+  .logo span { color: var(--green); }
+  .nav-links { display: flex; gap: 32px; list-style: none; }
+  .nav-links a { color: var(--gray); text-decoration: none; font-size: 15px; font-weight: 600; transition: color 0.2s; }
+  .nav-links a:hover { color: var(--white); }
+  .nav-cta { display: flex; gap: 12px; align-items: center; }
+
+  /* User avatar in nav */
+  .nav-user { display: flex; align-items: center; gap: 10px; cursor: pointer; }
+  .nav-avatar {
+    width: 36px; height: 36px; border-radius: 50%;
+    background: linear-gradient(135deg, var(--green), var(--green-dark));
+    display: flex; align-items: center; justify-content: center;
+    font-size: 14px; font-weight: 700; color: var(--navy);
+  }
+  .nav-user-name { font-size: 14px; font-weight: 600; color: var(--white); }
+
+  .btn-outline {
+    padding: 10px 22px; border: 1.5px solid var(--green); color: var(--green);
+    border-radius: 8px; font-family: 'Cairo', sans-serif; font-weight: 700;
+    font-size: 14px; cursor: pointer; background: transparent; transition: all 0.2s;
+  }
+  .btn-outline:hover { background: var(--green-glow); }
+  .btn-primary {
+    padding: 10px 22px; background: var(--green); color: var(--navy); border: none;
+    border-radius: 8px; font-family: 'Cairo', sans-serif; font-weight: 700;
+    font-size: 14px; cursor: pointer; transition: all 0.2s;
+  }
+  .btn-primary:hover { background: var(--green-dark); transform: translateY(-1px); }
+
+  /* HERO */
+  .hero {
+    min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    text-align: center; padding: 120px 20px 80px; position: relative; overflow: hidden;
+  }
+  .hero::before {
+    content: ''; position: absolute; width: 600px; height: 600px;
+    background: radial-gradient(circle, rgba(0,200,150,0.12) 0%, transparent 70%);
+    top: 50%; left: 50%; transform: translate(-50%, -50%); pointer-events: none;
+  }
+  .hero-badge {
+    display: inline-flex; align-items: center; gap: 8px;
+    background: rgba(0,200,150,0.1); border: 1px solid rgba(0,200,150,0.3);
+    border-radius: 100px; padding: 8px 18px; font-size: 13px; color: var(--green);
+    font-weight: 600; margin-bottom: 28px;
+  }
+  .hero h1 { font-size: clamp(36px,6vw,72px); font-weight: 900; line-height: 1.1; margin-bottom: 24px; letter-spacing: -1px; }
+  .hero h1 .highlight { color: var(--green); }
+  .hero p { font-size: 18px; color: var(--gray); max-width: 560px; margin: 0 auto 40px; line-height: 1.7; font-weight: 400; }
+  .hero-btns { display: flex; gap: 16px; justify-content: center; flex-wrap: wrap; margin-bottom: 60px; }
+  .btn-hero {
+    padding: 16px 36px; background: var(--green); color: var(--navy); border: none;
+    border-radius: 10px; font-family: 'Cairo', sans-serif; font-weight: 800; font-size: 16px;
+    cursor: pointer; transition: all 0.2s; box-shadow: 0 0 30px rgba(0,200,150,0.3);
+  }
+  .btn-hero:hover { transform: translateY(-2px); box-shadow: 0 0 50px rgba(0,200,150,0.5); }
+  .btn-hero-outline {
+    padding: 16px 36px; background: transparent; color: var(--white);
+    border: 1.5px solid rgba(255,255,255,0.2); border-radius: 10px;
+    font-family: 'Cairo', sans-serif; font-weight: 700; font-size: 16px; cursor: pointer; transition: all 0.2s;
+  }
+  .btn-hero-outline:hover { border-color: var(--green); color: var(--green); }
+
+  /* Stats */
+  .stats-bar { display: flex; gap: 48px; justify-content: center; flex-wrap: wrap; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 48px; }
+  .stat-item { text-align: center; }
+  .stat-num { font-size: 32px; font-weight: 900; color: var(--white); display: block; }
+  .stat-num span { color: var(--green); }
+  .stat-label { font-size: 13px; color: var(--gray); font-weight: 600; margin-top: 4px; }
+
+  /* SECTIONS */
+  .section { padding: 100px 40px; max-width: 1200px; margin: 0 auto; }
+  .section-eyebrow { font-size: 12px; font-weight: 700; color: var(--green); letter-spacing: 3px; text-transform: uppercase; margin-bottom: 16px; text-align: center; }
+  .section-title { font-size: clamp(28px,4vw,48px); font-weight: 900; text-align: center; margin-bottom: 16px; line-height: 1.2; }
+  .section-sub { text-align: center; color: var(--gray); font-size: 16px; margin-bottom: 64px; max-width: 500px; margin-left: auto; margin-right: auto; }
+
+  /* STEPS */
+  .steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px,1fr)); gap: 24px; }
+  .step-card { background: var(--navy-mid); border: 1px solid rgba(255,255,255,0.06); border-radius: 16px; padding: 32px 28px; position: relative; transition: border-color 0.2s; }
+  .step-card:hover { border-color: rgba(0,200,150,0.3); }
+  .step-num { font-size: 48px; font-weight: 900; color: rgba(0,200,150,0.15); line-height: 1; margin-bottom: 20px; font-family: 'Inter', sans-serif; }
+  .step-icon { font-size: 32px; margin-bottom: 16px; }
+  .step-title { font-size: 18px; font-weight: 700; margin-bottom: 10px; }
+  .step-desc { font-size: 14px; color: var(--gray); line-height: 1.7; font-weight: 400; }
+
+  /* CAMPAIGNS */
+  .campaigns-section { background: var(--navy-mid); padding: 100px 0; }
+  .campaigns-inner { max-width: 1200px; margin: 0 auto; padding: 0 40px; }
+  .campaigns-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px,1fr)); gap: 24px; }
+  .campaign-card { background: var(--navy); border-radius: 16px; overflow: hidden; border: 1px solid rgba(255,255,255,0.06); transition: transform 0.2s, border-color 0.2s; cursor: pointer; }
+  .campaign-card:hover { transform: translateY(-4px); border-color: rgba(0,200,150,0.2); }
+  .campaign-img { width: 100%; height: 180px; background: linear-gradient(135deg, var(--navy-light), var(--navy-mid)); display: flex; align-items: center; justify-content: center; font-size: 48px; }
+  .campaign-body { padding: 24px; }
+  .campaign-tag { display: inline-block; background: rgba(0,200,150,0.1); color: var(--green); font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 100px; margin-bottom: 12px; letter-spacing: 1px; text-transform: uppercase; }
+  .campaign-title { font-size: 16px; font-weight: 700; margin-bottom: 8px; line-height: 1.4; }
+  .campaign-desc { font-size: 13px; color: var(--gray); margin-bottom: 20px; line-height: 1.6; font-weight: 400; }
+  .progress-wrap { margin-bottom: 12px; }
+  .progress-bar { height: 6px; background: rgba(255,255,255,0.08); border-radius: 100px; overflow: hidden; margin-bottom: 8px; }
+  .progress-fill { height: 100%; background: linear-gradient(90deg, var(--green), #00FFB3); border-radius: 100px; transition: width 1s ease; }
+  .progress-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--gray); font-weight: 600; }
+  .progress-meta .raised { color: var(--green); }
+  .donate-btn { width: 100%; padding: 12px; background: var(--green); color: var(--navy); border: none; border-radius: 8px; font-family: 'Cairo', sans-serif; font-weight: 800; font-size: 14px; cursor: pointer; transition: all 0.2s; margin-top: 16px; }
+  .donate-btn:hover { background: var(--green-dark); }
+
+  /* PRICING */
+  .pricing-box { background: var(--navy-mid); border: 1px solid rgba(0,200,150,0.2); border-radius: 20px; padding: 60px 48px; text-align: center; max-width: 600px; margin: 0 auto; position: relative; overflow: hidden; }
+  .pricing-box::before { content: ''; position: absolute; top: 0; left: 50%; transform: translateX(-50%); width: 200px; height: 2px; background: linear-gradient(90deg, transparent, var(--green), transparent); }
+  .price-big { font-size: 80px; font-weight: 900; color: var(--green); line-height: 1; font-family: 'Inter', sans-serif; margin-bottom: 8px; }
+  .price-big sup { font-size: 32px; vertical-align: top; margin-top: 16px; }
+  .price-label { font-size: 16px; color: var(--gray); margin-bottom: 40px; font-weight: 600; }
+  .pricing-features { list-style: none; text-align: right; margin-bottom: 40px; }
+  .pricing-features li { padding: 12px 0; border-bottom: 1px solid rgba(255,255,255,0.06); font-size: 15px; display: flex; align-items: center; gap: 10px; color: var(--gray); font-weight: 600; }
+  .pricing-features li:last-child { border-bottom: none; }
+  .pricing-features .check { color: var(--green); font-size: 18px; }
+
+  /* USDT */
+  .usdt-section { background: linear-gradient(135deg, #0D2A1E, var(--navy)); border-top: 1px solid rgba(0,200,150,0.1); border-bottom: 1px solid rgba(0,200,150,0.1); padding: 80px 40px; }
+  .usdt-inner { max-width: 900px; margin: 0 auto; display: grid; grid-template-columns: 1fr 1fr; gap: 60px; align-items: center; }
+  .usdt-flow { display: flex; flex-direction: column; gap: 0; }
+  .flow-step { display: flex; align-items: center; gap: 16px; padding: 16px 20px; background: rgba(0,200,150,0.06); border-radius: 12px; margin-bottom: 4px; border: 1px solid rgba(0,200,150,0.1); }
+  .flow-arrow { text-align: center; color: var(--green); font-size: 20px; padding: 4px 0; }
+  .flow-icon { font-size: 24px; }
+  .flow-text { font-size: 14px; font-weight: 600; }
+  .flow-sub { font-size: 12px; color: var(--gray); font-weight: 400; }
+
+  /* FOOTER */
+  footer { background: #080F18; padding: 60px 40px 32px; border-top: 1px solid rgba(255,255,255,0.05); }
+  .footer-top { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr; gap: 48px; max-width: 1200px; margin: 0 auto 48px; }
+  .footer-brand p { color: var(--gray); font-size: 14px; line-height: 1.7; margin-top: 12px; font-weight: 400; max-width: 260px; }
+  .footer-col h4 { font-size: 13px; font-weight: 700; color: var(--white); margin-bottom: 16px; letter-spacing: 1px; text-transform: uppercase; }
+  .footer-col a { display: block; color: var(--gray); text-decoration: none; font-size: 14px; margin-bottom: 10px; font-weight: 400; transition: color 0.2s; }
+  .footer-col a:hover { color: var(--green); }
+  .footer-bottom { max-width: 1200px; margin: 0 auto; border-top: 1px solid rgba(255,255,255,0.05); padding-top: 24px; display: flex; justify-content: space-between; align-items: center; font-size: 13px; color: var(--gray); flex-wrap: wrap; gap: 12px; }
+  .usdt-badge { display: inline-flex; align-items: center; gap: 6px; background: rgba(38,161,123,0.15); border: 1px solid rgba(38,161,123,0.3); padding: 4px 12px; border-radius: 100px; font-size: 12px; color: var(--green); font-weight: 700; }
+
+  /* MODALS */
+  .modal-overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.75); z-index: 999; align-items: center; justify-content: center; padding: 20px; }
+  .modal-overlay.active { display: flex; }
+  .modal { background: var(--navy-mid); border-radius: 20px; padding: 40px; width: 100%; max-width: 480px; border: 1px solid rgba(0,200,150,0.2); position: relative; max-height: 90vh; overflow-y: auto; }
+  .modal-close { position: absolute; top: 16px; left: 16px; background: none; border: none; color: var(--gray); font-size: 24px; cursor: pointer; line-height: 1; }
+  .modal-close:hover { color: var(--white); }
+  .modal h3 { font-size: 22px; font-weight: 800; margin-bottom: 8px; }
+  .modal p { color: var(--gray); font-size: 14px; margin-bottom: 28px; font-weight: 400; }
+
+  /* DONATE MODAL */
+  .amounts { display: grid; grid-template-columns: repeat(3,1fr); gap: 10px; margin-bottom: 20px; }
+  .amount-btn { padding: 14px; background: rgba(255,255,255,0.04); border: 1.5px solid rgba(255,255,255,0.1); border-radius: 10px; color: var(--white); font-family: 'Cairo', sans-serif; font-weight: 700; font-size: 16px; cursor: pointer; transition: all 0.2s; }
+  .amount-btn:hover, .amount-btn.active { border-color: var(--green); background: rgba(0,200,150,0.1); color: var(--green); }
+  .input-group { margin-bottom: 16px; }
+  .input-group label { font-size: 13px; font-weight: 700; color: var(--gray); display: block; margin-bottom: 8px; }
+  .input-group input, .input-group select, .input-group textarea {
+    width: 100%; padding: 14px 16px; background: rgba(255,255,255,0.05);
+    border: 1.5px solid rgba(255,255,255,0.1); border-radius: 10px; color: var(--white);
+    font-family: 'Cairo', sans-serif; font-size: 15px; outline: none; transition: border-color 0.2s;
+  }
+  .input-group input:focus, .input-group select:focus, .input-group textarea:focus { border-color: var(--green); }
+  .input-group input.error, .input-group select.error, .input-group textarea.error { border-color: var(--red) !important; }
+  .input-group select option { background: var(--navy-mid); color: var(--white); }
+  .input-group textarea { resize: vertical; min-height: 100px; }
+  .field-error { font-size: 12px; color: var(--red); margin-top: 5px; display: none; }
+  .field-error.show { display: block; }
+
+  .pay-methods { display: flex; gap: 10px; margin-bottom: 20px; }
+  .pay-method { flex: 1; padding: 12px; background: rgba(255,255,255,0.04); border: 1.5px solid rgba(255,255,255,0.1); border-radius: 10px; cursor: pointer; text-align: center; font-size: 13px; font-weight: 700; color: var(--gray); transition: all 0.2s; }
+  .pay-method.active { border-color: var(--green); color: var(--green); background: rgba(0,200,150,0.08); }
+  .pay-method .method-icon { font-size: 20px; display: block; margin-bottom: 4px; }
+  .fee-note { font-size: 12px; color: var(--gray); text-align: center; margin-bottom: 20px; font-weight: 400; }
+  .fee-note span { color: var(--green); }
+  .btn-donate-now { width: 100%; padding: 16px; background: var(--green); color: var(--navy); border: none; border-radius: 10px; font-family: 'Cairo', sans-serif; font-weight: 800; font-size: 16px; cursor: pointer; transition: all 0.2s; }
+  .btn-donate-now:hover { background: var(--green-dark); }
+
+  /* ===== LOGIN MODAL ===== */
+  .login-modal { max-width: 400px; text-align: center; }
+  .login-modal h3 { font-size: 24px; margin-bottom: 6px; }
+  .login-modal .sub { color: var(--gray); font-size: 14px; margin-bottom: 32px; }
+  .google-btn {
+    width: 100%; padding: 14px 20px; background: #fff; color: #3c4043;
+    border: none; border-radius: 10px; font-family: 'Cairo', sans-serif; font-weight: 700;
+    font-size: 15px; cursor: pointer; transition: all 0.2s; display: flex;
+    align-items: center; justify-content: center; gap: 12px; margin-bottom: 16px;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+  }
+  .google-btn:hover { box-shadow: 0 4px 16px rgba(0,0,0,0.4); transform: translateY(-1px); }
+  .google-logo { width: 20px; height: 20px; }
+  .login-divider { display: flex; align-items: center; gap: 12px; margin: 16px 0; }
+  .login-divider::before, .login-divider::after { content: ''; flex: 1; height: 1px; background: rgba(255,255,255,0.1); }
+  .login-divider span { font-size: 12px; color: var(--gray); }
+  .email-login-form { display: none; }
+  .email-login-form.show { display: block; }
+  .login-toggle { background: none; border: none; color: var(--green); font-family: 'Cairo', sans-serif; font-size: 14px; cursor: pointer; text-decoration: underline; }
+
+  /* ===== AUTH MODALS (REGISTER / RESET / VERIFY) ===== */
+  .auth-modal { max-width: 420px; text-align: center; }
+  .auth-modal h3 { font-size: 22px; margin-bottom: 6px; }
+  .auth-modal .sub { color: var(--gray); font-size: 14px; margin-bottom: 24px; }
+  .auth-back-link {
+    background: none; border: none; color: var(--green); font-family: 'Cairo', sans-serif;
+    font-size: 13px; cursor: pointer; text-decoration: underline; margin-top: 16px; display: inline-block;
+  }
+  .auth-back-link:hover { color: var(--green-dark); }
+
+  /* Password strength bar */
+  .password-strength { height: 5px; border-radius: 100px; margin-top: 8px; transition: all 0.4s; background: rgba(255,255,255,0.08); }
+  .password-strength.weak   { background: linear-gradient(90deg, var(--red) 33%, rgba(255,255,255,0.08) 33%); }
+  .password-strength.medium { background: linear-gradient(90deg, var(--gold) 66%, rgba(255,255,255,0.08) 66%); }
+  .password-strength.strong { background: var(--green); }
+  .strength-label { font-size: 11px; margin-top: 5px; font-weight: 600; }
+
+  /* Username availability */
+  .username-status { font-size: 12px; margin-top: 5px; font-weight: 600; min-height: 18px; }
+
+  /* Info box inside modals */
+  .auth-info-box {
+    background: rgba(0,200,150,0.06); border: 1px solid rgba(0,200,150,0.2);
+    border-radius: 12px; padding: 16px; text-align: right; margin-bottom: 20px;
+  }
+  .auth-info-box p { font-size: 13px; color: var(--gray); margin: 0; line-height: 1.6; }
+
+  /* Verification / success screen inside modal */
+  .auth-success-screen { padding: 10px 0; }
+  .auth-success-icon { font-size: 56px; margin-bottom: 14px; }
+  .auth-success-screen h3 { font-size: 20px; font-weight: 900; margin-bottom: 10px; }
+  .auth-success-screen p { color: var(--gray); font-size: 14px; line-height: 1.6; margin-bottom: 20px; }
+  .auth-email-highlight {
+    background: rgba(0,200,150,0.08); border: 1px solid rgba(0,200,150,0.25);
+    border-radius: 10px; padding: 12px 16px; font-size: 14px; font-weight: 700;
+    color: var(--green); word-break: break-all; margin-bottom: 16px;
+  }
+
+  /* ===== CAMPAIGN WIZARD ===== */
+  .wizard-modal { max-width: 520px; }
+  .wizard-steps-bar { display: flex; align-items: center; gap: 0; margin-bottom: 32px; position: relative; }
+  .wizard-step-dot {
+    width: 32px; height: 32px; border-radius: 50%; background: rgba(255,255,255,0.08);
+    border: 2px solid rgba(255,255,255,0.1); display: flex; align-items: center;
+    justify-content: center; font-size: 13px; font-weight: 700; color: var(--gray);
+    position: relative; z-index: 1; flex-shrink: 0; transition: all 0.3s;
+  }
+  .wizard-step-dot.active { background: var(--green); border-color: var(--green); color: var(--navy); }
+  .wizard-step-dot.done { background: var(--green-dark); border-color: var(--green-dark); color: white; }
+  .wizard-step-line { flex: 1; height: 2px; background: rgba(255,255,255,0.1); transition: background 0.3s; }
+  .wizard-step-line.done { background: var(--green-dark); }
+  .wizard-step-label { font-size: 11px; color: var(--gray); text-align: center; margin-top: 6px; }
+  .wizard-steps-labels { display: flex; justify-content: space-between; margin-top: 6px; margin-bottom: 24px; }
+  .wizard-steps-labels span { font-size: 11px; color: var(--gray); flex: 1; text-align: center; }
+  .wizard-steps-labels span.active { color: var(--green); font-weight: 700; }
+
+  .wizard-page { display: none; }
+  .wizard-page.active { display: block; }
+  .wizard-page h4 { font-size: 18px; font-weight: 800; margin-bottom: 4px; }
+  .wizard-page .page-sub { font-size: 13px; color: var(--gray); margin-bottom: 20px; }
+
+  .wizard-nav { display: flex; gap: 12px; margin-top: 24px; }
+  .btn-wizard-back { flex: 1; padding: 14px; background: rgba(255,255,255,0.06); border: 1.5px solid rgba(255,255,255,0.1); border-radius: 10px; color: var(--gray); font-family: 'Cairo', sans-serif; font-weight: 700; font-size: 15px; cursor: pointer; transition: all 0.2s; }
+  .btn-wizard-back:hover { background: rgba(255,255,255,0.1); color: var(--white); }
+  .btn-wizard-next { flex: 2; padding: 14px; background: var(--green); border: none; border-radius: 10px; color: var(--navy); font-family: 'Cairo', sans-serif; font-weight: 800; font-size: 15px; cursor: pointer; transition: all 0.2s; }
+  .btn-wizard-next:hover { background: var(--green-dark); }
+
+  /* Image upload */
+  .upload-area {
+    border: 2px dashed rgba(255,255,255,0.15); border-radius: 12px; padding: 32px;
+    text-align: center; cursor: pointer; transition: all 0.2s; background: rgba(255,255,255,0.02);
+  }
+  .upload-area:hover { border-color: var(--green); background: rgba(0,200,150,0.04); }
+  .upload-area.has-file { border-color: var(--green); background: rgba(0,200,150,0.06); }
+  .upload-icon { font-size: 36px; margin-bottom: 8px; }
+  .upload-text { font-size: 14px; color: var(--gray); font-weight: 600; }
+  .upload-sub { font-size: 12px; color: rgba(255,255,255,0.3); margin-top: 4px; }
+  #uploadInput { display: none; }
+
+  /* Category pills */
+  .category-grid { display: grid; grid-template-columns: repeat(3,1fr); gap: 10px; }
+  .cat-pill {
+    padding: 12px 8px; background: rgba(255,255,255,0.04); border: 1.5px solid rgba(255,255,255,0.1);
+    border-radius: 10px; text-align: center; cursor: pointer; transition: all 0.2s;
+    font-size: 13px; font-weight: 700; color: var(--gray);
+  }
+  .cat-pill:hover { border-color: var(--green); color: var(--green); }
+  .cat-pill.selected { border-color: var(--green); background: rgba(0,200,150,0.1); color: var(--green); }
+  .cat-pill .cat-emoji { font-size: 20px; display: block; margin-bottom: 4px; }
+
+  /* Success screen */
+  .success-screen { text-align: center; padding: 20px 0; }
+  .success-icon { font-size: 64px; margin-bottom: 16px; }
+  .success-screen h3 { font-size: 24px; font-weight: 900; margin-bottom: 12px; }
+  .success-screen p { color: var(--gray); font-size: 15px; line-height: 1.6; margin-bottom: 24px; }
+  .campaign-link-box { background: rgba(0,200,150,0.08); border: 1px solid rgba(0,200,150,0.3); border-radius: 10px; padding: 14px 16px; font-size: 13px; color: var(--green); font-weight: 600; word-break: break-all; margin-bottom: 16px; }
+
+  /* RESPONSIVE */
+  @media (max-width: 768px) {
+    nav { padding: 16px 20px; }
+    .nav-links { display: none; }
+    .section { padding: 60px 20px; }
+    .footer-top { grid-template-columns: 1fr 1fr; gap: 32px; }
+    .usdt-inner { grid-template-columns: 1fr; gap: 40px; }
+    .campaigns-inner { padding: 0 20px; }
+    .campaigns-section { padding: 60px 0; }
+    .usdt-section { padding: 60px 20px; }
+    footer { padding: 48px 20px 24px; }
+    .stats-bar { gap: 32px; }
+    .category-grid { grid-template-columns: repeat(2,1fr); }
+  }
+  @media (max-width: 480px) {
+    .footer-top { grid-template-columns: 1fr; }
+    .footer-bottom { flex-direction: column; text-align: center; }
+  }
+
+  /* Animations */
+  @keyframes fadeUp { from { opacity: 0; transform: translateY(24px); } to { opacity: 1; transform: translateY(0); } }
+  .hero > * { animation: fadeUp 0.6s ease both; }
+  .hero-badge { animation-delay: 0.1s; }
+  .hero h1 { animation-delay: 0.2s; }
+  .hero p { animation-delay: 0.3s; }
+  .hero-btns { animation-delay: 0.4s; }
+  .stats-bar { animation-delay: 0.5s; }
+  ::-webkit-scrollbar { width: 6px; }
+  ::-webkit-scrollbar-track { background: var(--navy); }
+  ::-webkit-scrollbar-thumb { background: rgba(0,200,150,0.3); border-radius: 3px; }
+
+  /* LANGUAGE TOGGLE */
+  .btn-lang {
+    padding: 7px 14px; border: 1.5px solid rgba(255,255,255,0.15); background: rgba(255,255,255,0.05);
+    color: var(--gray); border-radius: 8px; font-family: 'Cairo','Inter',sans-serif; font-weight: 700;
+    font-size: 13px; cursor: pointer; transition: all 0.2s; letter-spacing: 1px;
+  }
+  .btn-lang:hover { border-color: var(--green); color: var(--green); }
+
+  /* DASHBOARD */
+  #dashboardPage {
+    display: none; position: fixed; inset: 0; z-index: 600;
+    background: var(--navy); overflow-y: auto;
+  }
+  #dashboardPage.active { display: block; }
+  .dash-wrap { display: flex; min-height: 100vh; }
+  .dash-sidebar {
+    width: 240px; background: var(--navy-mid); border-left: 1px solid rgba(255,255,255,0.06);
+    padding: 24px 0; display: flex; flex-direction: column; position: sticky; top: 0;
+    height: 100vh; overflow-y: auto; flex-shrink: 0;
+  }
+  .dash-logo { padding: 0 24px 24px; border-bottom: 1px solid rgba(255,255,255,0.06); }
+  .dash-user-card { padding: 20px 24px; border-bottom: 1px solid rgba(255,255,255,0.06); }
+  .dash-avatar-big {
+    width: 52px; height: 52px; border-radius: 50%;
+    background: linear-gradient(135deg, var(--green), var(--green-dark));
+    display: flex; align-items: center; justify-content: center;
+    font-size: 22px; font-weight: 800; color: var(--navy); margin-bottom: 10px;
+  }
+  .dash-user-name { font-size: 15px; font-weight: 700; }
+  .dash-user-email { font-size: 12px; color: var(--gray); margin-top: 2px; }
+  .dash-nav { padding: 16px 0; flex: 1; }
+  .dash-nav-item {
+    display: flex; align-items: center; gap: 12px; padding: 12px 24px;
+    color: var(--gray); font-size: 14px; font-weight: 600; cursor: pointer;
+    transition: all 0.2s; border-right: 3px solid transparent; margin-bottom: 2px;
+  }
+  .dash-nav-item:hover { background: rgba(255,255,255,0.04); color: var(--white); }
+  .dash-nav-item.active { background: rgba(0,200,150,0.08); color: var(--green); border-right-color: var(--green); }
+  .dash-nav-icon { font-size: 18px; width: 22px; text-align: center; }
+  .dash-content { flex: 1; padding: 32px; overflow-y: auto; }
+  .dash-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 28px; flex-wrap: wrap; gap: 12px; }
+  .dash-title { font-size: 24px; font-weight: 900; }
+  .dash-sub { font-size: 14px; color: var(--gray); margin-top: 2px; }
+  .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px,1fr)); gap: 16px; margin-bottom: 28px; }
+  .stat-card {
+    background: var(--navy-mid); border: 1px solid rgba(255,255,255,0.06);
+    border-radius: 14px; padding: 22px 20px; transition: border-color 0.2s;
+  }
+  .stat-card:hover { border-color: rgba(0,200,150,0.2); }
+  .stat-card-icon { font-size: 28px; margin-bottom: 10px; }
+  .stat-card-val { font-size: 26px; font-weight: 900; color: var(--white); }
+  .stat-card-val.green { color: var(--green); }
+  .stat-card-label { font-size: 12px; color: var(--gray); font-weight: 600; margin-top: 4px; }
+  .stat-card-change { font-size: 11px; margin-top: 6px; font-weight: 700; }
+  .stat-card-change.up { color: var(--green); }
+  .stat-card-change.down { color: var(--red); }
+
+  /* CAMPAIGN LIST IN DASH */
+  .dash-campaign-card {
+    background: var(--navy-mid); border: 1px solid rgba(255,255,255,0.06);
+    border-radius: 14px; padding: 20px; margin-bottom: 14px; transition: all 0.2s;
+  }
+  .dash-campaign-card:hover { border-color: rgba(0,200,150,0.2); }
+  .dcc-header { display: flex; align-items: flex-start; gap: 16px; margin-bottom: 14px; }
+  .dcc-emoji { font-size: 36px; width: 52px; height: 52px; background: rgba(255,255,255,0.04); border-radius: 10px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .dcc-info { flex: 1; min-width: 0; }
+  .dcc-title { font-size: 15px; font-weight: 700; margin-bottom: 4px; }
+  .dcc-meta { font-size: 12px; color: var(--gray); }
+  .dcc-status { display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px; border-radius: 100px; font-size: 11px; font-weight: 700; flex-shrink: 0; }
+  .status-review { background: rgba(255,184,48,0.15); color: var(--gold); }
+  .status-active { background: rgba(0,200,150,0.12); color: var(--green); }
+  .status-ended { background: rgba(255,255,255,0.06); color: var(--gray); }
+  .status-rejected { background: rgba(255,75,75,0.1); color: var(--red); }
+  .dcc-progress { margin-bottom: 12px; }
+  .dcc-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .btn-sm {
+    padding: 7px 14px; border-radius: 8px; font-family: 'Cairo',sans-serif;
+    font-size: 12px; font-weight: 700; cursor: pointer; transition: all 0.2s; border: none;
+  }
+  .btn-sm-green { background: rgba(0,200,150,0.12); color: var(--green); }
+  .btn-sm-green:hover { background: rgba(0,200,150,0.2); }
+  .btn-sm-outline { background: rgba(255,255,255,0.05); color: var(--gray); border: 1px solid rgba(255,255,255,0.1); }
+  .btn-sm-outline:hover { color: var(--white); border-color: rgba(255,255,255,0.3); }
+  .btn-sm-red { background: rgba(255,75,75,0.1); color: var(--red); }
+  .btn-sm-red:hover { background: rgba(255,75,75,0.2); }
+
+  /* DONORS TABLE */
+  .dash-table { width: 100%; border-collapse: collapse; }
+  .dash-table th { text-align: right; padding: 10px 14px; font-size: 12px; font-weight: 700; color: var(--gray); border-bottom: 1px solid rgba(255,255,255,0.06); text-transform: uppercase; letter-spacing: 1px; }
+  .dash-table td { padding: 14px; font-size: 14px; border-bottom: 1px solid rgba(255,255,255,0.04); }
+  .dash-table tr:last-child td { border-bottom: none; }
+  .dash-table tr:hover td { background: rgba(255,255,255,0.02); }
+  .table-wrap { background: var(--navy-mid); border: 1px solid rgba(255,255,255,0.06); border-radius: 14px; overflow: hidden; }
+
+  /* WITHDRAW */
+  .withdraw-box { background: var(--navy-mid); border: 1px solid rgba(0,200,150,0.2); border-radius: 16px; padding: 28px; max-width: 500px; }
+  .balance-big { font-size: 48px; font-weight: 900; color: var(--green); margin: 12px 0 4px; font-family: 'Inter',sans-serif; }
+
+  /* AVATAR DROPDOWN */
+  .nav-user { position: relative; }
+  .avatar-dropdown {
+    display: none; position: absolute; top: calc(100% + 10px); left: 0;
+    background: var(--navy-mid); border: 1px solid rgba(0,200,150,0.2);
+    border-radius: 14px; min-width: 200px; padding: 8px;
+    box-shadow: 0 8px 32px rgba(0,0,0,0.4); z-index: 200;
+  }
+  .avatar-dropdown.open { display: block; }
+  .avatar-dropdown-header { padding: 10px 12px 12px; border-bottom: 1px solid rgba(255,255,255,0.08); margin-bottom: 6px; }
+  .avatar-dropdown-header .dd-name { font-size: 14px; font-weight: 700; color: var(--white); }
+  .avatar-dropdown-header .dd-email { font-size: 12px; color: var(--gray); margin-top: 2px; }
+  .dd-item {
+    display: flex; align-items: center; gap: 10px; padding: 10px 12px;
+    border-radius: 8px; cursor: pointer; font-size: 14px; font-weight: 600;
+    color: var(--gray); transition: all 0.15s; background: transparent; border: none;
+    width: 100%; text-align: right; font-family: 'Cairo', sans-serif;
+  }
+  .dd-item:hover { background: rgba(255,255,255,0.06); color: var(--white); }
+  .dd-item.dd-admin { color: var(--red); }
+  .dd-item.dd-admin:hover { background: rgba(255,75,75,0.08); }
+  .dd-item.dd-logout { color: var(--red); }
+  .dd-item.dd-logout:hover { background: rgba(255,75,75,0.08); }
+  .dd-sep { height: 1px; background: rgba(255,255,255,0.06); margin: 4px 0; }
+
+  /* ADMIN */
+  .admin-badge { background: rgba(255,75,75,0.12); color: var(--red); border: 1px solid rgba(255,75,75,0.2); padding: 3px 10px; border-radius: 100px; font-size: 11px; font-weight: 700; }
+  .dash-tab-bar { display: flex; gap: 0; border-bottom: 1px solid rgba(255,255,255,0.08); margin-bottom: 24px; }
+  .dash-tab { padding: 10px 20px; font-size: 14px; font-weight: 700; color: var(--gray); cursor: pointer; border-bottom: 2px solid transparent; transition: all 0.2s; }
+  .dash-tab.active { color: var(--green); border-bottom-color: var(--green); }
+  .dash-panel { display: none; }
+  .dash-panel.active { display: block; }
+
+  /* NOTIFICATIONS */
+  .notif-item { display: flex; gap: 14px; padding: 14px 0; border-bottom: 1px solid rgba(255,255,255,0.06); }
+  .notif-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); flex-shrink: 0; margin-top: 4px; }
+  .notif-dot.read { background: rgba(255,255,255,0.15); }
+
+  /* CHART BAR */
+  .mini-chart { display: flex; align-items: flex-end; gap: 4px; height: 60px; margin-top: 12px; }
+  .mini-bar { flex: 1; background: rgba(0,200,150,0.2); border-radius: 3px 3px 0 0; transition: background 0.2s; min-width: 0; }
+  .mini-bar:hover { background: rgba(0,200,150,0.5); }
+
+  @media (max-width: 768px) {
+    .dash-sidebar { display: none; }
+    .dash-content { padding: 20px 16px; }
+    .stats-grid { grid-template-columns: repeat(2,1fr); }
+  }
+</style>
+</head>
+<body>
+
+<!-- NAV -->
+<nav>
+  <div class="logo">Giva<span>lo</span></div>
+  <ul class="nav-links">
+    <li><a href="#campaigns" data-ar="الحملات" data-en="Campaigns">الحملات</a></li>
+    <li><a href="#how" data-ar="كيف يعمل" data-en="How it Works">كيف يعمل</a></li>
+    <li><a href="#pricing" data-ar="الرسوم" data-en="Fees">الرسوم</a></li>
+    <li><a href="#payout" data-ar="السحب" data-en="Payout">السحب</a></li>
+  </ul>
+  <div class="nav-cta" id="navCta">
+    <button class="btn-lang" onclick="toggleLang()" id="langBtn" title="Switch Language">EN</button>
+    <button class="btn-outline" onclick="openLogin()" data-ar="تسجيل الدخول" data-en="Login">تسجيل الدخول</button>
+    <button class="btn-primary" onclick="openStartCampaign()" data-ar="ابدأ حملتك" data-en="Start Campaign">ابدأ حملتك</button>
+  </div>
+  <div class="nav-user" id="navUser" style="display:none">
+    <button class="btn-lang" onclick="toggleLang()" id="langBtn2" title="Switch Language">EN</button>
+    <div style="position:relative">
+      <div style="display:flex;align-items:center;gap:8px;cursor:pointer" onclick="toggleAvatarDropdown(event)">
+        <div class="nav-avatar" id="navAvatar">م</div>
+        <span class="nav-user-name" id="navUserName">مرحباً!</span>
+        <span style="color:var(--gray);font-size:10px">▼</span>
+      </div>
+      <div class="avatar-dropdown" id="avatarDropdown">
+        <div class="avatar-dropdown-header">
+          <div class="dd-name" id="ddName">محمد</div>
+          <div class="dd-email" id="ddEmail">mohammed@gmail.com</div>
+        </div>
+        <button class="dd-item" onclick="openDashboard(); closeAvatarDropdown()">
+          <span>📊</span><span data-ar="لوحة التحكم" data-en="Dashboard">لوحة التحكم</span>
+        </button>
+        <button class="dd-item dd-admin" id="ddAdminBtn" onclick="openAdminPanel(); closeAvatarDropdown()" style="display:none">
+          <span>🔐</span><span data-ar="إدارة الموقع" data-en="Admin Panel">إدارة الموقع</span>
+        </button>
+        <div class="dd-sep"></div>
+        <button class="dd-item dd-logout" onclick="logout()">
+          <span>🚪</span><span data-ar="تسجيل الخروج" data-en="Sign Out">تسجيل الخروج</span>
+        </button>
+      </div>
+    </div>
+    <button class="btn-primary" style="margin-right:8px" onclick="openStartCampaign()" data-ar="+ حملة جديدة" data-en="+ New Campaign">+ حملة جديدة</button>
+  </div>
+</nav>
+
+<!-- HERO -->
+<section class="hero">
+  <div style="max-width:800px; position:relative; z-index:1;">
+    <div class="hero-badge" data-ar="🌍 منصة التبرعات للعالم العربي" data-en="🌍 Donation Platform for the Arab World">🌍 منصة التبرعات للعالم العربي</div>
+    <h1>جمع التبرعات<br><span class="highlight">بلا حدود بنكية</span></h1>
+    <p>أطلق حملتك من أي مكان — نستقبل التبرعات بالفيزا والماستركارد،<br>ونوصلها إليك عبر <strong style="color:var(--green)">USDT</strong> مباشرة في محفظتك.</p>
+    <div class="hero-btns">
+      <button class="btn-hero" onclick="openStartCampaign()">🚀 ابدأ حملتك مجاناً</button>
+      <button class="btn-hero-outline" onclick="document.getElementById('campaigns').scrollIntoView({behavior:'smooth'})">تصفح الحملات</button>
+    </div>
+    <div class="stats-bar">
+      <div class="stat-item"><span class="stat-num">+<span>2,400</span></span><div class="stat-label">حملة ناجحة</div></div>
+      <div class="stat-item"><span class="stat-num">$<span>1.8M</span></span><div class="stat-label">تم جمعها</div></div>
+      <div class="stat-item"><span class="stat-num"><span>47</span></span><div class="stat-label">دولة</div></div>
+      <div class="stat-item"><span class="stat-num"><span>5</span>%</span><div class="stat-label">رسوم فقط</div></div>
+    </div>
+  </div>
+</section>
+
+<!-- HOW IT WORKS -->
+<section class="section" id="how">
+  <div class="section-eyebrow">كيف يعمل Givalo</div>
+  <h2 class="section-title">أربع خطوات وحملتك تنطلق</h2>
+  <p class="section-sub">بدون حساب بنكي دولي، بدون تعقيد — فقط هويتك ومحفظة USDT</p>
+  <div class="steps">
+    <div class="step-card"><div class="step-num">01</div><div class="step-icon">📝</div><div class="step-title">أنشئ حملتك</div><div class="step-desc">سجّل مجاناً، أضف قصتك وصورك والمبلغ المستهدف. التسجيل لا يأخذ أكثر من 5 دقائق.</div></div>
+    <div class="step-card"><div class="step-num">02</div><div class="step-icon">📢</div><div class="step-title">شارك مع العالم</div><div class="step-desc">انشر رابط حملتك على واتساب وفيسبوك وتويتر. الداعمون من أي دولة يتبرعون بسهولة.</div></div>
+    <div class="step-card"><div class="step-num">03</div><div class="step-icon">💳</div><div class="step-title">استقبال التبرعات</div><div class="step-desc">المتبرعون يدفعون بالفيزا أو الماستركارد أو كريبتو من أي مكان في العالم بأمان تام.</div></div>
+    <div class="step-card"><div class="step-num">04</div><div class="step-icon">⚡</div><div class="step-title">استلم بـ USDT</div><div class="step-desc">بعد انتهاء الحملة، نرسل لك المبلغ كاملاً (بعد 5% رسوم) مباشرة لمحفظة USDT الخاصة بك.</div></div>
+  </div>
+</section>
+
+<!-- CAMPAIGNS -->
+<section class="campaigns-section" id="campaigns">
+  <div class="campaigns-inner">
+    <div class="section-eyebrow">حملات نشطة</div>
+    <h2 class="section-title">ساعد اليوم</h2>
+    <p class="section-sub" style="margin-bottom:48px">حملات حقيقية تحتاج دعمك الآن</p>
+    <div class="campaigns-grid" id="publicCampaignsGrid">
+      <!-- تُحمَّل من Firestore تلقائياً -->
+      <div style="text-align:center;padding:48px;color:var(--gray);grid-column:1/-1">⏳ جاري تحميل الحملات...</div>
+    </div>
+  </div>
+</section>
+
+<!-- USDT SECTION -->
+<section class="usdt-section" id="payout">
+  <div class="usdt-inner">
+    <div>
+      <div class="section-eyebrow" style="text-align:right">كيف تصلك الأموال</div>
+      <h2 class="section-title" style="text-align:right; font-size:36px; margin-bottom:16px">بدون بنك دولي،<br>أموالك تصلك</h2>
+      <p style="color:var(--gray); font-size:15px; line-height:1.8; font-weight:400; margin-bottom:24px">نحن ندير العلاقة مع بوابات الدفع الدولية. أنت فقط تحتاج محفظة USDT — والباقي علينا.</p>
+      <div class="usdt-badge">✅ متاح لفلسطين ومناطق بدون بنوك دولية</div>
+    </div>
+    <div class="usdt-flow">
+      <div class="flow-step"><div class="flow-icon">💳</div><div><div class="flow-text">المتبرع يدفع بالفيزا</div><div class="flow-sub">من أي دولة في العالم</div></div></div>
+      <div class="flow-arrow">↓</div>
+      <div class="flow-step"><div class="flow-icon">🏦</div><div><div class="flow-text">Givalo تستقبل المبلغ</div><div class="flow-sub">عبر بوابة دفع آمنة</div></div></div>
+      <div class="flow-arrow">↓</div>
+      <div class="flow-step"><div class="flow-icon">🔄</div><div><div class="flow-text">تحويل لـ USDT</div><div class="flow-sub">بسعر السوق الفوري</div></div></div>
+      <div class="flow-arrow">↓</div>
+      <div class="flow-step" style="border-color:rgba(0,200,150,0.4); background:rgba(0,200,150,0.1)"><div class="flow-icon">✅</div><div><div class="flow-text" style="color:var(--green)">يصل لمحفظتك</div><div class="flow-sub">خلال 24-48 ساعة</div></div></div>
+    </div>
+  </div>
+</section>
+
+<!-- PRICING -->
+<section class="section" id="pricing">
+  <div class="section-eyebrow">الرسوم</div>
+  <h2 class="section-title">شفافية كاملة</h2>
+  <p class="section-sub">لا رسوم خفية، لا اشتراك شهري — فقط 5% عند النجاح</p>
+  <div class="pricing-box">
+    <div class="price-big"><sup>%</sup>5</div>
+    <div class="price-label">من المبلغ المجموع فقط — لا شيء مسبقاً</div>
+    <ul class="pricing-features">
+      <li><span class="check">✓</span> إنشاء الحملة مجاني تماماً</li>
+      <li><span class="check">✓</span> لا رسوم إذا لم تجمع شيئاً</li>
+      <li><span class="check">✓</span> استقبال الفيزا والماستركارد</li>
+      <li><span class="check">✓</span> صرف عبر USDT (TRC-20)</li>
+      <li><span class="check">✓</span> صفحة حملة احترافية</li>
+      <li><span class="check">✓</span> دعم عربي مباشر</li>
+      <li><span class="check">✓</span> تقارير ولوحة تحكم</li>
+    </ul>
+    <button class="btn-hero" style="width:100%" onclick="openStartCampaign()">ابدأ حملتك مجاناً</button>
+  </div>
+</section>
+
+<!-- FOOTER -->
+<footer>
+  <div class="footer-top">
+    <div class="footer-brand">
+      <div class="logo">Giva<span>lo</span></div>
+      <p>منصة التبرعات الأولى المصممة لمن لا يملك حساباً بنكياً دولياً. أموالك تصلك عبر USDT بأمان وشفافية.</p>
+    </div>
+    <div class="footer-col"><h4>المنصة</h4><a href="#">ابدأ حملة</a><a href="#">تصفح الحملات</a><a href="#">كيف يعمل</a><a href="#">الرسوم</a></div>
+    <div class="footer-col"><h4>الدعم</h4><a href="#">مركز المساعدة</a><a href="#">تواصل معنا</a><a href="#">الأسئلة الشائعة</a><a href="#">واتساب</a></div>
+    <div class="footer-col"><h4>قانوني</h4><a href="#">سياسة الخصوصية</a><a href="#">شروط الاستخدام</a><a href="#">سياسة الاسترداد</a></div>
+  </div>
+  <div class="footer-bottom">
+    <span>© 2026 Givalo — جميع الحقوق محفوظة</span>
+    <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap; justify-content:center">
+      <span class="usdt-badge">⚡ USDT TRC-20</span>
+      <span class="usdt-badge">💳 Visa & Mastercard</span>
+    </div>
+  </div>
+</footer>
+
+<!-- ===== LOGIN MODAL ===== -->
+<div class="modal-overlay" id="loginModal">
+  <div class="modal login-modal">
+    <button class="modal-close" onclick="closeModal('loginModal')">×</button>
+    <div style="font-size:40px; margin-bottom:12px">👋</div>
+    <h3>مرحباً بك في Givalo</h3>
+    <p class="sub">سجّل دخولك لتتمكن من إنشاء وإدارة حملاتك</p>
+
+    <button class="google-btn" onclick="loginWithGoogle()">
+      <svg class="google-logo" viewBox="0 0 24 24">
+        <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+        <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+        <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/>
+        <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/>
+      </svg>
+      المتابعة مع Google
+    </button>
+
+    <div class="login-divider"><span>أو</span></div>
+
+    <button class="login-toggle" onclick="toggleEmailForm()">تسجيل الدخول بالبريد الإلكتروني</button>
+
+    <div style="margin-top:14px; display:flex; align-items:center; gap:8px; justify-content:center">
+      <span style="font-size:13px; color:var(--gray)">ليس لديك حساب؟</span>
+      <button class="login-toggle" onclick="openRegisterModal()" style="font-size:13px">إنشاء حساب جديد ←</button>
+    </div>
+
+    <div class="email-login-form" id="emailLoginForm">
+      <div class="input-group" style="margin-top:16px">
+        <label>البريد الإلكتروني</label>
+        <input type="email" id="loginEmail" placeholder="your@email.com">
+        <div class="field-error" id="loginEmailErr">يرجى إدخال بريد إلكتروني صحيح</div>
+      </div>
+      <div class="input-group">
+        <label style="display:flex; justify-content:space-between; align-items:center">
+          <span>كلمة المرور</span>
+          <button type="button" onclick="openResetModal()" style="background:none;border:none;color:var(--green);font-family:Cairo,sans-serif;font-size:12px;cursor:pointer;text-decoration:underline;font-weight:600">نسيت كلمة المرور؟</button>
+        </label>
+        <input type="password" id="loginPass" placeholder="••••••••">
+        <div class="field-error" id="loginPassErr">كلمة المرور يجب أن تكون 6 أحرف على الأقل</div>
+      </div>
+      <button class="btn-donate-now" onclick="loginWithEmail()" style="margin-top:8px">دخول 🔓</button>
+    </div>
+
+    <p style="margin-top:20px; font-size:12px; color:rgba(255,255,255,0.3)">
+      بالمتابعة توافق على <a href="#" style="color:var(--green)">شروط الاستخدام</a> و<a href="#" style="color:var(--green)">سياسة الخصوصية</a>
+    </p>
+  </div>
+</div>
+
+<!-- ===== REGISTER MODAL ===== -->
+<div class="modal-overlay" id="registerModal">
+  <div class="modal auth-modal" style="max-height:92vh; overflow-y:auto">
+    <button class="modal-close" onclick="closeModal('registerModal')">×</button>
+
+    <!-- Step 1: Form -->
+    <div id="regFormView">
+      <div style="font-size:38px; margin-bottom:10px">✨</div>
+      <h3>إنشاء حساب جديد</h3>
+      <p class="sub">انضم إلى Givalo وابدأ حملتك اليوم</p>
+
+      <button class="google-btn" onclick="loginWithGoogle()">
+        <svg class="google-logo" viewBox="0 0 24 24">
+          <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+          <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+          <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/>
+          <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/>
+        </svg>
+        التسجيل عبر Google (بدون تحقق)
+      </button>
+
+      <div class="login-divider"><span>أو بالبريد الإلكتروني</span></div>
+
+      <div class="input-group" style="text-align:right">
+        <label>اسم المستخدم <span style="color:var(--gray);font-weight:400;font-size:11px">(يُعرض في الموقع — @username)</span></label>
+        <input type="text" id="regUsername" placeholder="ahmed_123" oninput="checkUsernameAvailability(this.value)" autocomplete="username" style="direction:ltr;text-align:left">
+        <div class="username-status" id="usernameStatus"></div>
+        <div class="field-error" id="regUsernameErr">اسم مستخدم صالح: أحرف إنجليزية وأرقام و _ (3 أحرف على الأقل)</div>
+      </div>
+      <div class="input-group" style="text-align:right">
+        <label>الاسم الكامل</label>
+        <input type="text" id="regName" placeholder="أحمد محمد">
+        <div class="field-error" id="regNameErr">يرجى إدخال اسمك الكامل (حرفان على الأقل)</div>
+      </div>
+      <div class="input-group" style="text-align:right">
+        <label>البريد الإلكتروني</label>
+        <input type="email" id="regEmail" placeholder="your@email.com" style="direction:ltr;text-align:left">
+        <div class="field-error" id="regEmailErr">يرجى إدخال بريد إلكتروني صحيح</div>
+      </div>
+      <div class="input-group" style="text-align:right">
+        <label>كلمة المرور</label>
+        <input type="password" id="regPass" placeholder="••••••••" oninput="checkPasswordStrength(this.value)" autocomplete="new-password">
+        <div class="password-strength" id="passStrengthBar"></div>
+        <div class="strength-label" id="passStrengthLabel"></div>
+        <div class="field-error" id="regPassErr">كلمة المرور يجب أن تكون 6 أحرف على الأقل</div>
+      </div>
+      <div class="input-group" style="text-align:right">
+        <label>تأكيد كلمة المرور</label>
+        <input type="password" id="regPassConfirm" placeholder="••••••••" autocomplete="new-password">
+        <div class="field-error" id="regPassConfirmErr">كلمتا المرور غير متطابقتين</div>
+      </div>
+
+      <button class="btn-donate-now" onclick="registerWithEmail()" id="regSubmitBtn" style="margin-top:8px">
+        إنشاء الحساب وإرسال رابط التأكيد 📧
+      </button>
+
+      <p style="margin-top:14px">
+        <button class="auth-back-link" onclick="closeModal('registerModal'); openLogin()">← لديك حساب؟ سجّل دخولك</button>
+      </p>
+      <p style="margin-top:10px; font-size:11px; color:rgba(255,255,255,0.3)">
+        بالتسجيل توافق على <a href="#" style="color:var(--green)">شروط الاستخدام</a> و<a href="#" style="color:var(--green)">سياسة الخصوصية</a>
+      </p>
+    </div>
+
+    <!-- Step 2: Verification sent -->
+    <div id="regSuccessView" style="display:none">
+      <div class="auth-success-screen">
+        <div class="auth-success-icon">📧</div>
+        <h3>تحقق من بريدك الإلكتروني</h3>
+        <p>أرسلنا رابط التأكيد إلى:</p>
+        <div class="auth-email-highlight" id="regSentEmail"></div>
+        <p>افتح بريدك واضغط على رابط التفعيل، ثم عُد لتسجيل الدخول.</p>
+        <div class="auth-info-box">
+          <p>⏱ الرابط صالح لمدة 24 ساعة<br>📁 تحقق من مجلد الـ Spam إذا لم يصلك</p>
+        </div>
+        <button class="btn-donate-now" onclick="resendVerificationEmail()" style="margin-bottom:10px">إعادة إرسال البريد 🔄</button>
+        <br>
+        <button class="auth-back-link" onclick="closeModal('registerModal'); openLogin()">← العودة لتسجيل الدخول</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===== EMAIL NOT VERIFIED MODAL ===== -->
+<div class="modal-overlay" id="verifyPendingModal">
+  <div class="modal auth-modal">
+    <button class="modal-close" onclick="closeModal('verifyPendingModal')">×</button>
+    <div class="auth-success-screen">
+      <div class="auth-success-icon">⚠️</div>
+      <h3>البريد الإلكتروني غير مؤكد</h3>
+      <p>حسابك موجود لكن لم يتم تأكيد البريد بعد. تحقق من:</p>
+      <div class="auth-email-highlight" id="verifyPendingEmail"></div>
+      <div class="auth-info-box">
+        <p>📁 تحقق من مجلد Spam أو Junk إذا لم تجد الرسالة</p>
+      </div>
+      <button class="btn-donate-now" onclick="resendVerificationByEmail()" id="resendVerifyBtn" style="margin-bottom:10px">
+        إعادة إرسال رابط التأكيد 📧
+      </button>
+      <br>
+      <button class="auth-back-link" onclick="closeModal('verifyPendingModal'); openLogin()">← محاولة تسجيل الدخول مجدداً</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== RESET PASSWORD MODAL ===== -->
+<div class="modal-overlay" id="resetModal">
+  <div class="modal auth-modal">
+    <button class="modal-close" onclick="closeModal('resetModal')">×</button>
+
+    <!-- Step 1: Enter email -->
+    <div id="resetFormView">
+      <div style="font-size:38px; margin-bottom:10px">🔑</div>
+      <h3>نسيت كلمة المرور؟</h3>
+      <p class="sub">أدخل بريدك الإلكتروني وسنرسل لك رابط إعادة التعيين فوراً</p>
+
+      <div class="input-group" style="text-align:right">
+        <label>البريد الإلكتروني المسجّل</label>
+        <input type="email" id="resetEmail" placeholder="your@email.com" style="direction:ltr;text-align:left">
+        <div class="field-error" id="resetEmailErr">يرجى إدخال بريد إلكتروني صحيح</div>
+      </div>
+
+      <button class="btn-donate-now" onclick="submitResetPassword()" style="margin-top:8px">
+        إرسال رابط إعادة التعيين 📧
+      </button>
+
+      <p style="margin-top:14px">
+        <button class="auth-back-link" onclick="closeModal('resetModal'); openLogin()">← العودة لتسجيل الدخول</button>
+      </p>
+    </div>
+
+    <!-- Step 2: Email sent -->
+    <div id="resetSuccessView" style="display:none">
+      <div class="auth-success-screen">
+        <div class="auth-success-icon">✅</div>
+        <h3>تم الإرسال بنجاح!</h3>
+        <p>أرسلنا رابط إعادة تعيين كلمة المرور إلى:</p>
+        <div class="auth-email-highlight" id="resetSentEmail"></div>
+        <p>اضغط على الرابط في البريد وستتمكن من إنشاء كلمة مرور جديدة.</p>
+        <div class="auth-info-box">
+          <p>⏱ الرابط صالح لمدة ساعة واحدة فقط<br>📁 تحقق من مجلد Spam إذا لم يصلك</p>
+        </div>
+        <button class="btn-donate-now" onclick="closeModal('resetModal'); openLogin()">
+          العودة لتسجيل الدخول 🔓
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ===== DONATE MODAL ===== -->
+<div class="modal-overlay" id="donateModal">
+  <div class="modal">
+    <button class="modal-close" onclick="closeModal('donateModal')">×</button>
+    <h3 id="modalTitle">تبرع للحملة</h3>
+    <p>اختر المبلغ وطريقة الدفع المناسبة لك</p>
+    <div class="amounts">
+      <button class="amount-btn" onclick="selectAmount(this,10)">$10</button>
+      <button class="amount-btn active" onclick="selectAmount(this,25)">$25</button>
+      <button class="amount-btn" onclick="selectAmount(this,50)">$50</button>
+      <button class="amount-btn" onclick="selectAmount(this,100)">$100</button>
+      <button class="amount-btn" onclick="selectAmount(this,200)">$200</button>
+      <button class="amount-btn" onclick="selectAmount(this,0)">أخرى</button>
+    </div>
+    <div class="input-group">
+      <label>المبلغ (دولار أمريكي)</label>
+      <input type="number" id="customAmount" value="25" min="1" placeholder="أدخل المبلغ">
+    </div>
+    <div style="margin-bottom:16px">
+      <label style="font-size:13px; font-weight:700; color:var(--gray); display:block; margin-bottom:10px">طريقة الدفع</label>
+      <div class="pay-methods">
+        <div class="pay-method active" onclick="selectMethod(this)"><span class="method-icon">💳</span>فيزا/ماستر</div>
+        <div class="pay-method" onclick="selectMethod(this)"><span class="method-icon">₮</span>USDT</div>
+        <div class="pay-method" onclick="selectMethod(this)"><span class="method-icon">₿</span>بيتكوين</div>
+      </div>
+    </div>
+    <div class="fee-note">رسوم المنصة: <span>5%</span> — تذهب لدعم Givalo واستمراريتها</div>
+    <button class="btn-donate-now" id="donateFinalBtn">تبرع بـ $25 الآن ❤️</button>
+  </div>
+</div>
+
+<!-- ===== CAMPAIGN WIZARD MODAL ===== -->
+<div class="modal-overlay" id="startModal">
+  <div class="modal wizard-modal">
+    <button class="modal-close" onclick="closeModal('startModal')">×</button>
+
+    <!-- Progress Bar -->
+    <div class="wizard-steps-bar">
+      <div class="wizard-step-dot active" id="dot1">1</div>
+      <div class="wizard-step-line" id="line1"></div>
+      <div class="wizard-step-dot" id="dot2">2</div>
+      <div class="wizard-step-line" id="line2"></div>
+      <div class="wizard-step-dot" id="dot3">3</div>
+      <div class="wizard-step-line" id="line3"></div>
+      <div class="wizard-step-dot" id="dot4">4</div>
+    </div>
+    <div class="wizard-steps-labels">
+      <span class="active" id="lbl1">المعلومات</span>
+      <span id="lbl2">التفاصيل</span>
+      <span id="lbl3">الصورة</span>
+      <span id="lbl4">السحب</span>
+    </div>
+
+    <!-- STEP 1: Basic Info -->
+    <div class="wizard-page active" id="wizStep1">
+      <h4>معلومات الحملة</h4>
+      <p class="page-sub">أخبرنا عن حملتك بإيجاز</p>
+      <div class="input-group">
+        <label>اسم الحملة *</label>
+        <input type="text" id="w_title" placeholder="مثال: علاج طفلي المريض">
+        <div class="field-error" id="err_title">يرجى كتابة اسم الحملة (5 أحرف على الأقل)</div>
+      </div>
+      <div class="input-group">
+        <label>التصنيف *</label>
+        <div class="category-grid" id="catGrid">
+          <div class="cat-pill" onclick="selectCat(this,'صحة')"><span class="cat-emoji">🏥</span>صحة</div>
+          <div class="cat-pill" onclick="selectCat(this,'تعليم')"><span class="cat-emoji">📚</span>تعليم</div>
+          <div class="cat-pill" onclick="selectCat(this,'إسكان')"><span class="cat-emoji">🏠</span>إسكان</div>
+          <div class="cat-pill" onclick="selectCat(this,'طوارئ')"><span class="cat-emoji">🚨</span>طوارئ</div>
+          <div class="cat-pill" onclick="selectCat(this,'أيتام')"><span class="cat-emoji">👶</span>أيتام</div>
+          <div class="cat-pill" onclick="selectCat(this,'أخرى')"><span class="cat-emoji">✨</span>أخرى</div>
+        </div>
+        <input type="hidden" id="w_category">
+        <div class="field-error" id="err_category">يرجى اختيار تصنيف للحملة</div>
+      </div>
+      <div class="input-group">
+        <label>المبلغ المستهدف ($) *</label>
+        <input type="number" id="w_goal" placeholder="مثال: 5000" min="100">
+        <div class="field-error" id="err_goal">يرجى إدخال مبلغ مستهدف (100$ على الأقل)</div>
+      </div>
+      <div class="wizard-nav">
+        <button class="btn-wizard-next" onclick="wizardNext(1)">التالي ←</button>
+      </div>
+    </div>
+
+    <!-- STEP 2: Details -->
+    <div class="wizard-page" id="wizStep2">
+      <h4>تفاصيل الحملة</h4>
+      <p class="page-sub">اشرح قصتك للمتبرعين</p>
+      <div class="input-group">
+        <label>وصف الحملة *</label>
+        <textarea id="w_desc" placeholder="اشرح وضعك، لماذا تحتاج للمساعدة، وكيف سيُستخدم المبلغ..." rows="5"></textarea>
+        <div class="field-error" id="err_desc">يرجى كتابة وصف للحملة (30 حرف على الأقل)</div>
+      </div>
+      <div class="input-group">
+        <label>مدة الحملة *</label>
+        <select id="w_duration">
+          <option value="">اختر المدة</option>
+          <option value="7">7 أيام</option>
+          <option value="14">14 يوم</option>
+          <option value="30">30 يوم</option>
+          <option value="60">60 يوم</option>
+          <option value="90">90 يوم</option>
+        </select>
+        <div class="field-error" id="err_duration">يرجى تحديد مدة الحملة</div>
+      </div>
+      <div class="input-group">
+        <label>رقم التواصل (واتساب) *</label>
+        <input type="tel" id="w_phone" placeholder="+970 5XX XXX XXX">
+        <div class="field-error" id="err_phone">يرجى إدخال رقم واتساب صحيح (10 أرقام على الأقل)</div>
+      </div>
+      <div class="wizard-nav">
+        <button class="btn-wizard-back" onclick="wizardBack(2)">← رجوع</button>
+        <button class="btn-wizard-next" onclick="wizardNext(2)">التالي ←</button>
+      </div>
+    </div>
+
+    <!-- STEP 3: Image -->
+    <div class="wizard-page" id="wizStep3">
+      <h4>صورة الحملة</h4>
+      <p class="page-sub">الصورة تزيد التبرعات بشكل كبير</p>
+      <div class="upload-area" id="uploadArea" onclick="document.getElementById('uploadInput').click()">
+        <div class="upload-icon" id="uploadIcon">📷</div>
+        <div class="upload-text" id="uploadText">اضغط لرفع صورة الحملة</div>
+        <div class="upload-sub">JPG, PNG — حتى 5 ميجابايت</div>
+        <input type="file" id="uploadInput" accept="image/*" onchange="handleUpload(this)">
+      </div>
+      <div class="field-error" id="err_image" style="margin-top:8px">يرجى رفع صورة للحملة</div>
+      <p style="font-size:12px; color:rgba(255,255,255,0.3); margin-top:12px; text-align:center">يمكنك تخطي هذه الخطوة إذا لم تكن لديك صورة الآن</p>
+      <div class="wizard-nav">
+        <button class="btn-wizard-back" onclick="wizardBack(3)">← رجوع</button>
+        <button class="btn-wizard-next" onclick="wizardNext(3)">التالي ←</button>
+      </div>
+    </div>
+
+    <!-- STEP 4: Payout -->
+    <div class="wizard-page" id="wizStep4">
+      <h4>معلومات الاستلام</h4>
+      <p class="page-sub">أين نرسل لك التبرعات؟</p>
+      <div class="input-group">
+        <label>عنوان محفظة USDT (TRC-20) *</label>
+        <input type="text" id="w_wallet" placeholder="TXxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx">
+        <div class="field-error" id="err_wallet">يرجى إدخال عنوان محفظة USDT صحيح (يبدأ بـ T)</div>
+      </div>
+      <div class="input-group">
+        <label>البريد الإلكتروني *</label>
+        <input type="email" id="w_email" placeholder="your@email.com">
+        <div class="field-error" id="err_email">يرجى إدخال بريد إلكتروني صحيح</div>
+      </div>
+      <div style="background:rgba(0,200,150,0.06); border:1px solid rgba(0,200,150,0.2); border-radius:10px; padding:14px 16px; margin-bottom:8px">
+        <p style="font-size:13px; color:var(--gray); margin:0; line-height:1.6">⚠️ تأكد من صحة عنوان المحفظة — لا يمكن استرداد الأموال المرسلة لعنوان خاطئ.</p>
+      </div>
+      <div class="wizard-nav">
+        <button class="btn-wizard-back" onclick="wizardBack(4)">← رجوع</button>
+        <button class="btn-wizard-next" onclick="wizardSubmit()" style="background:var(--green)">🚀 أطلق حملتي!</button>
+      </div>
+    </div>
+
+    <!-- SUCCESS -->
+    <div class="wizard-page" id="wizSuccess">
+      <div class="success-screen">
+        <div class="success-icon">🎉</div>
+        <h3>حملتك انطلقت!</h3>
+        <p>تم إرسال حملتك للمراجعة وستكون متاحة خلال ساعات. شارك الرابط الآن!</p>
+        <div class="campaign-link-box" id="campaignLink">givalo.com/c/campaign-xxxxx</div>
+        <button class="btn-donate-now" onclick="copyCampaignLink()">📋 نسخ الرابط</button>
+        <button class="btn-wizard-back" style="width:100%; margin-top:10px" onclick="closeModal('startModal')">إغلاق</button>
+      </div>
+    </div>
+
+  </div>
+</div>
+
+<!-- ===== CAMPAIGN PAGE OVERLAY ===== -->
+<div id="campaignPage" style="display:none; position:fixed; inset:0; z-index:500; background:var(--navy); overflow-y:auto;">
+
+  <!-- Campaign Page Nav -->
+  <div style="position:sticky; top:0; z-index:10; background:rgba(13,27,42,0.97); backdrop-filter:blur(12px); border-bottom:1px solid rgba(0,200,150,0.1); padding:14px 20px; display:flex; align-items:center; gap:14px;">
+    <button onclick="closeCampaignPage()" style="background:rgba(255,255,255,0.08); border:none; color:var(--white); width:38px; height:38px; border-radius:50%; font-size:20px; cursor:pointer; display:flex; align-items:center; justify-content:center; flex-shrink:0;">←</button>
+    <div class="logo" style="font-size:20px;">Giva<span>lo</span></div>
+  </div>
+
+  <!-- Campaign Hero Image -->
+  <div id="cpHeroImg" style="width:100%; height:260px; background:linear-gradient(135deg,#1A3050,#132236); display:flex; align-items:center; justify-content:center; font-size:80px;"></div>
+
+  <!-- Campaign Body -->
+  <div style="max-width:760px; margin:0 auto; padding:24px 20px 120px;">
+
+    <!-- Tag + Title -->
+    <span id="cpTag" style="display:inline-block; background:rgba(0,200,150,0.1); color:var(--green); font-size:11px; font-weight:700; padding:4px 12px; border-radius:100px; margin-bottom:14px; letter-spacing:1px; text-transform:uppercase;"></span>
+    <h1 id="cpTitle" style="font-size:clamp(22px,5vw,32px); font-weight:900; line-height:1.3; margin-bottom:12px;"></h1>
+
+    <!-- Owner -->
+    <div style="display:flex; align-items:center; gap:10px; margin-bottom:24px;">
+      <div id="cpOwnerAvatar" style="width:38px; height:38px; border-radius:50%; background:linear-gradient(135deg,var(--green),var(--green-dark)); display:flex; align-items:center; justify-content:center; font-size:16px; font-weight:700; color:var(--navy); flex-shrink:0;"></div>
+      <div>
+        <div id="cpOwnerName" style="font-size:14px; font-weight:700;"></div>
+        <div id="cpDate" style="font-size:12px; color:var(--gray);"></div>
+      </div>
+      <div class="usdt-badge" style="margin-right:auto;">✅ موثّقة</div>
+    </div>
+
+    <!-- Progress -->
+    <div style="background:var(--navy-mid); border:1px solid rgba(255,255,255,0.08); border-radius:16px; padding:24px; margin-bottom:24px;">
+      <div style="display:flex; justify-content:space-between; align-items:baseline; margin-bottom:12px;">
+        <div>
+          <span id="cpRaised" style="font-size:28px; font-weight:900; color:var(--green);"></span>
+          <span style="font-size:14px; color:var(--gray); margin-right:6px;">تم جمعها</span>
+        </div>
+        <div style="text-align:left;">
+          <span id="cpGoalText" style="font-size:14px; color:var(--gray);"></span>
+        </div>
+      </div>
+      <div style="height:10px; background:rgba(255,255,255,0.08); border-radius:100px; overflow:hidden; margin-bottom:12px;">
+        <div id="cpProgressBar" style="height:100%; background:linear-gradient(90deg,var(--green),#00FFB3); border-radius:100px; transition:width 1s ease;"></div>
+      </div>
+      <div style="display:flex; justify-content:space-between; font-size:13px; color:var(--gray); font-weight:600;">
+        <span id="cpPercent"></span>
+        <span id="cpDonorsCount"></span>
+        <span id="cpDaysLeft"></span>
+      </div>
+    </div>
+
+    <!-- Donate Button (sticky at bottom on mobile) -->
+    <div id="cpDonateFixed" style="position:fixed; bottom:0; left:0; right:0; padding:16px 20px; background:rgba(13,27,42,0.97); backdrop-filter:blur(12px); border-top:1px solid rgba(0,200,150,0.1); z-index:10; display:flex; gap:10px;">
+      <button onclick="cpShare()" style="padding:14px 16px; background:rgba(255,255,255,0.08); border:none; border-radius:10px; color:var(--white); font-family:'Cairo',sans-serif; font-size:20px; cursor:pointer;">🔗</button>
+      <button onclick="cpOpenDonate()" style="flex:1; padding:14px; background:var(--green); border:none; border-radius:10px; color:var(--navy); font-family:'Cairo',sans-serif; font-weight:800; font-size:16px; cursor:pointer;">❤️ تبرع الآن</button>
+    </div>
+
+    <!-- Story -->
+    <div style="margin-bottom:28px;">
+      <h3 style="font-size:18px; font-weight:800; margin-bottom:14px; padding-bottom:10px; border-bottom:1px solid rgba(255,255,255,0.08);">قصة الحملة</h3>
+      <div id="cpStory" style="color:var(--gray); font-size:15px; line-height:1.9; font-weight:400;"></div>
+    </div>
+
+    <!-- Updates -->
+    <div style="margin-bottom:28px;">
+      <h3 style="font-size:18px; font-weight:800; margin-bottom:14px; padding-bottom:10px; border-bottom:1px solid rgba(255,255,255,0.08);">آخر التحديثات</h3>
+      <div id="cpUpdates"></div>
+    </div>
+
+    <!-- Recent Donors -->
+    <div>
+      <h3 style="font-size:18px; font-weight:800; margin-bottom:14px; padding-bottom:10px; border-bottom:1px solid rgba(255,255,255,0.08);">آخر المتبرعين</h3>
+      <div id="cpDonors"></div>
+    </div>
+
+  </div>
+</div>
+
+<script>
+  // ===================== STATE =====================
+  let currentUser = null;
+  let wizardData = { image: false };
+
+  // Campaign data
+  const CAMPAIGNS = [
+    {
+      id: 0, emoji: '🏥', tag: 'صحة', tagColor: '#FF6B6B',
+      title: 'علاج طفل يحتاج عملية جراحية عاجلة',
+      owner: 'أم أحمد الغزاوي', ownerInitial: 'أ',
+      date: 'منذ 12 يوم', daysLeft: 18,
+      raised: 10800, goal: 15000, percent: 72, donors: 247,
+      story: `أحمد طفل في السابعة من عمره، يعاني من عيب خلقي في القلب تشخّصه الأطباء منذ ولادته. كان من المقرر إجراء العملية في السنة الأولى من عمره، لكن الظروف والحصار حالا دون ذلك.
+
+اليوم، يحتاج أحمد إلى عملية قلب مفتوح عاجلة في أحد المستشفيات خارج غزة. تكلفة العملية والسفر والإقامة تبلغ $15,000 — مبلغ يفوق قدرة عائلته بكثير.
+
+والده عامل بناء فقد عمله، وأمه تعتني به طوال اليوم. كل دولار تتبرع به يقرّب أحمد خطوة من قلب سليم وحياة طبيعية.
+
+ساعدنا في منح أحمد فرصة الحياة التي يستحقها.`,
+      updates: [
+        { date: 'منذ يومين', text: 'تم إنهاء إجراءات سفر أحمد ووالدته. ننتظر التأشيرة.' },
+        { date: 'منذ أسبوع', text: 'تواصل معنا مستشفى في مصر ووافق على استقبال أحمد بمجرد اكتمال التمويل.' },
+      ],
+      recentDonors: [
+        { name: 'متبرع من السعودية', amount: 200, time: 'منذ ساعة' },
+        { name: 'أبو محمد', amount: 50, time: 'منذ 3 ساعات' },
+        { name: 'متبرع مجهول', amount: 100, time: 'منذ 5 ساعات' },
+        { name: 'Khalid A.', amount: 500, time: 'أمس' },
+      ]
+    },
+    {
+      id: 1, emoji: '🏠', tag: 'إسكان', tagColor: '#FFB830',
+      title: 'إعادة بناء منزل لعائلة فقدت كل شيء',
+      owner: 'محمد سالم', ownerInitial: 'م',
+      date: 'منذ 3 أسابيع', daysLeft: 9,
+      raised: 3600, goal: 8000, percent: 45, donors: 89,
+      story: `عائلتنا من 6 أفراد — زوجي وأنا وأربعة أطفال — نسكن في خيمة منذ ثمانية أشهر بعد أن هُدم منزلنا.
+
+الشتاء قادم والأطفال يعانون من البرد. أكبر أبنائي عمره 12 سنة ويذاكر دروسه على ضوء الهاتف. نحتاج بشكل عاجل لبناء غرفتين وحمام وجدران تحمينا.
+
+المقاول قدّر التكلفة بـ $8,000 لأبسط مسكن آمن. كل تبرع مهما كان صغيراً يعني لنا الدفء والأمان.`,
+      updates: [
+        { date: 'منذ 3 أيام', text: 'تم التعاقد مع المقاول وبدأنا بشراء مواد البناء الأساسية.' },
+      ],
+      recentDonors: [
+        { name: 'متبرع من الإمارات', amount: 300, time: 'منذ ساعتين' },
+        { name: 'أخت كريمة', amount: 25, time: 'منذ 6 ساعات' },
+        { name: 'متبرع مجهول', amount: 50, time: 'أمس' },
+      ]
+    },
+    {
+      id: 2, emoji: '📚', tag: 'تعليم', tagColor: '#00C896',
+      title: 'أدوات مدرسية لـ 200 طفل محروم',
+      owner: 'جمعية أمل للتعليم', ownerInitial: 'ج',
+      date: 'منذ 5 أيام', daysLeft: 4,
+      raised: 4400, goal: 5000, percent: 88, donors: 312,
+      story: `في بداية كل عام دراسي، يصطف مئات الأطفال في مدرستنا دون حقائب أو كتب أو أقلام. آباؤهم يعملون يومياً فقط ليوفروا الخبز.
+
+هذا العام قررنا أن لا يبقى طفل واحد دون أدواته المدرسية. نحتاج $5,000 لتأمين حقيبة مدرسية كاملة (كتب، أقلام، كراسات، مسطرة، قاموس) لـ 200 طفل.
+
+وصلنا لـ 88% من الهدف — بضعة أيام تفصلنا عن إتمام المشروع. ساعدنا في إتمام الفرحة!`,
+      updates: [
+        { date: 'أمس', text: 'وصلنا 88%! تم شراء حقائب لـ 176 طفلاً. نحتاج $600 فقط لإكمال الـ 24 المتبقين.' },
+        { date: 'منذ 3 أيام', text: 'تم التنسيق مع المدرسة وسيتم التوزيع يوم الأحد القادم.' },
+      ],
+      recentDonors: [
+        { name: 'مجموعة شباب الخير', amount: 150, time: 'منذ 30 دقيقة' },
+        { name: 'Fatima H.', amount: 50, time: 'منذ ساعة' },
+        { name: 'متبرع من الكويت', amount: 200, time: 'منذ 3 ساعات' },
+        { name: 'متبرع مجهول', amount: 25, time: 'منذ 4 ساعات' },
+        { name: 'أبو يوسف', amount: 100, time: 'أمس' },
+      ]
+    }
+  ];
+
+  // ===================== CAMPAIGN PAGE =====================
+  let activeCampaign = null;
+
+  function closeCampaignPage() {
+    document.getElementById('campaignPage').style.display = 'none';
+    document.body.style.overflow = '';
+    activeCampaign = null;
+  }
+
+  function cpOpenDonate() {
+    if (activeCampaign && _currentDetailId) {
+      openDonateForCampaign(_currentDetailId, activeCampaign.title||'', _currentCampaignWallet||activeCampaign.wallet||'');
+    }
+  }
+
+  function cpShare() {
+    if (_currentDetailId) {
+      var url = window.location.origin + window.location.pathname + '?c=' + _currentDetailId;
+      if (navigator.share && activeCampaign) {
+        navigator.share({ title: activeCampaign.title, url: url }).catch(function(){});
+      } else {
+        navigator.clipboard.writeText(url).then(function(){ showToast('✅ تم نسخ رابط الحملة!'); }).catch(function(){ showToast('🔗 ' + url); });
+      }
+    }
+  }
+
+  // ===================== AVATAR DROPDOWN =====================
+  function toggleAvatarDropdown(e) {
+    e.stopPropagation();
+    document.getElementById('avatarDropdown').classList.toggle('open');
+  }
+
+  function closeAvatarDropdown() {
+    document.getElementById('avatarDropdown').classList.remove('open');
+  }
+
+  document.addEventListener('click', function() { closeAvatarDropdown(); });
+
+  function logout() {
+    closeAvatarDropdown();
+
+    // Stop all polling timers
+    if (window._notifPollTimer)  { clearInterval(window._notifPollTimer);  window._notifPollTimer  = null; }
+    if (window._donorsPollTimer) { clearInterval(window._donorsPollTimer); window._donorsPollTimer = null; }
+    if (window._userCampsPolling){ clearInterval(window._userCampsPolling);window._userCampsPolling= null; }
+
+    // Stop Firestore listeners
+    if (typeof _notifUnsub === 'function')         { try{_notifUnsub();}catch(e){}         _notifUnsub = null; }
+    if (typeof _donorsUnsub === 'function')        { try{_donorsUnsub();}catch(e){}        _donorsUnsub = null; }
+    if (typeof _userCampaignsUnsub === 'function') { try{_userCampaignsUnsub();}catch(e){} _userCampaignsUnsub = null; }
+    if (typeof _adminUnsub === 'function')         { try{_adminUnsub();}catch(e){}         _adminUnsub = null; }
+    if (typeof _pubUnsub === 'function')           { try{_pubUnsub();}catch(e){}           _pubUnsub = null; }
+
+    // Close dashboard if open
+    var dashboard = document.getElementById('dashboardPage');
+    if (dashboard) dashboard.style.display = 'none';
+    document.body.style.overflow = '';
+    currentUser = null;
+
+    // Sign out from Firebase
+    auth.signOut().then(function(){
+      showToast(currentLang === 'ar' ? '👋 تم تسجيل الخروج بنجاح' : '👋 Signed out successfully');
+    }).catch(function(e){
+      console.warn('signOut error:', e);
+      showToast(currentLang === 'ar' ? '👋 تم تسجيل الخروج بنجاح' : '👋 Signed out successfully');
+    });
+  }
+
+  function openAdminPanel() {
+    if (!currentUser) return;
+    openDashboard();
+    setTimeout(() => switchDashTab('admin'), 100);
+  }
+
+  // ===================== AUTH =====================
+  function openLogin() {
+    document.getElementById('loginModal').classList.add('active');
+  }
+
+  function toggleEmailForm() {
+    const f = document.getElementById('emailLoginForm');
+    f.classList.toggle('show');
+  }
+
+  function loginWithGoogle() {
+    // ← Firebase Google Sign-In الحقيقي
+    if (typeof window.firebaseLoginGoogle === 'function') {
+      window.firebaseLoginGoogle();
+    } else {
+      showToast('⏳ جارٍ تحميل Firebase، حاول مرة أخرى...');
+    }
+  }
+
+  function loginWithEmail() {
+    const email = document.getElementById('loginEmail').value.trim();
+    const pass  = document.getElementById('loginPass').value;
+    let valid = true;
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      showErr('loginEmailErr'); valid = false;
+    } else hideErr('loginEmailErr');
+    if (!pass || pass.length < 6) {
+      showErr('loginPassErr'); valid = false;
+    } else hideErr('loginPassErr');
+    if (!valid) return;
+
+    // ← Firebase Email/Password الحقيقي (تسجيل دخول أو إنشاء حساب)
+    if (typeof window.firebaseLoginEmail === 'function') {
+      window.firebaseLoginEmail(email, pass);
+    } else {
+      showToast('⏳ جارٍ تحميل Firebase، حاول مرة أخرى...');
+    }
+  }
+
+  // ===== AUTH UI FUNCTIONS =====
+
+  function openRegisterModal() {
+    closeModal('loginModal');
+    // Reset form
+    ['regUsername','regName','regEmail','regPass','regPassConfirm'].forEach(function(id){
+      var el = document.getElementById(id); if(el) el.value='';
+    });
+    ['regUsernameErr','regNameErr','regEmailErr','regPassErr','regPassConfirmErr'].forEach(function(id){ hideErr(id); });
+    var bar = document.getElementById('passStrengthBar');
+    var lbl = document.getElementById('passStrengthLabel');
+    var uStatus = document.getElementById('usernameStatus');
+    if (bar) bar.className = 'password-strength';
+    if (lbl) { lbl.textContent=''; }
+    if (uStatus) uStatus.textContent = '';
+    // Show form view, hide success view
+    var fv = document.getElementById('regFormView');
+    var sv = document.getElementById('regSuccessView');
+    if (fv) fv.style.display = 'block';
+    if (sv) sv.style.display = 'none';
+    document.getElementById('registerModal').classList.add('active');
+  }
+
+  function openResetModal() {
+    closeModal('loginModal');
+    var emailEl = document.getElementById('resetEmail');
+    if (emailEl) emailEl.value = '';
+    hideErr('resetEmailErr');
+    var fv = document.getElementById('resetFormView');
+    var sv = document.getElementById('resetSuccessView');
+    if (fv) fv.style.display = 'block';
+    if (sv) sv.style.display = 'none';
+    document.getElementById('resetModal').classList.add('active');
+  }
+
+  function checkPasswordStrength(val) {
+    var bar = document.getElementById('passStrengthBar');
+    var lbl = document.getElementById('passStrengthLabel');
+    if (!bar || !lbl) return;
+    if (!val) { bar.className='password-strength'; lbl.textContent=''; return; }
+    var hasUpper = /[A-Z]/.test(val);
+    var hasLower = /[a-z]/.test(val);
+    var hasNum   = /[0-9]/.test(val);
+    var strong   = val.length >= 8 && hasUpper && hasLower && hasNum;
+    var medium   = val.length >= 6;
+    if (strong) {
+      bar.className = 'password-strength strong';
+      lbl.textContent = '✅ قوية — ممتاز!';
+      lbl.style.color = 'var(--green)';
+    } else if (medium) {
+      bar.className = 'password-strength medium';
+      lbl.textContent = '⚠️ مقبولة — أضف أرقاماً وأحرفاً كبيرة لتقويتها';
+      lbl.style.color = 'var(--gold)';
+    } else {
+      bar.className = 'password-strength weak';
+      lbl.textContent = '❌ ضعيفة جداً — 6 أحرف على الأقل';
+      lbl.style.color = 'var(--red)';
+    }
+  }
+
+  function registerWithEmail() {
+    var username = (document.getElementById('regUsername').value || '').trim().toLowerCase();
+    var name     = (document.getElementById('regName').value || '').trim();
+    var email    = (document.getElementById('regEmail').value || '').trim();
+    var pass     = document.getElementById('regPass').value;
+    var confirm  = document.getElementById('regPassConfirm').value;
+    var valid    = true;
+
+    // Validate username
+    if (!username || username.length < 3 || !/^[a-z0-9_]+$/.test(username)) {
+      showErr('regUsernameErr'); valid = false;
+    } else hideErr('regUsernameErr');
+
+    // Validate name
+    if (!name || name.length < 2) {
+      showErr('regNameErr'); valid = false;
+    } else hideErr('regNameErr');
+
+    // Validate email
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      showErr('regEmailErr'); valid = false;
+    } else hideErr('regEmailErr');
+
+    // Validate password
+    if (!pass || pass.length < 6) {
+      showErr('regPassErr'); valid = false;
+    } else hideErr('regPassErr');
+
+    // Validate confirm
+    if (!confirm || confirm !== pass) {
+      showErr('regPassConfirmErr'); valid = false;
+    } else hideErr('regPassConfirmErr');
+
+    if (!valid) return;
+
+    // Disable button while processing
+    var btn = document.getElementById('regSubmitBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ جارٍ إنشاء الحساب...'; }
+
+    if (typeof window.firebaseRegister === 'function') {
+      window.firebaseRegister(username, name, email, pass);
+    } else {
+      showToast('⏳ جارٍ تحميل Firebase، حاول مرة أخرى...');
+    }
+
+    // Re-enable after 5s in case of error
+    setTimeout(function() {
+      if (btn) { btn.disabled = false; btn.textContent = 'إنشاء الحساب وإرسال رابط التأكيد 📧'; }
+    }, 5000);
+  }
+
+  function submitResetPassword() {
+    var email = (document.getElementById('resetEmail').value || '').trim();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      showErr('resetEmailErr'); return;
+    }
+    hideErr('resetEmailErr');
+    if (typeof window.firebaseResetPassword === 'function') {
+      window.firebaseResetPassword(email);
+    }
+  }
+
+  function showVerificationSent(email) {
+    var fv = document.getElementById('regFormView');
+    var sv = document.getElementById('regSuccessView');
+    var emailEl = document.getElementById('regSentEmail');
+    if (fv) fv.style.display = 'none';
+    if (sv) sv.style.display = 'block';
+    if (emailEl) emailEl.textContent = email;
+    document.getElementById('registerModal').classList.add('active');
+    // Store email for resend
+    window._lastRegEmail = email;
+    window._lastRegPass  = document.getElementById('regPass') ? document.getElementById('regPass').value : '';
+  }
+
+  function showVerificationPending(email) {
+    closeModal('loginModal');
+    var emailEl = document.getElementById('verifyPendingEmail');
+    if (emailEl) emailEl.textContent = email;
+    // Store for resend
+    window._pendingVerifyEmail = email;
+    document.getElementById('verifyPendingModal').classList.add('active');
+  }
+
+  function showResetEmailSent(email) {
+    var fv = document.getElementById('resetFormView');
+    var sv = document.getElementById('resetSuccessView');
+    var emailEl = document.getElementById('resetSentEmail');
+    if (fv) fv.style.display = 'none';
+    if (sv) sv.style.display = 'block';
+    if (emailEl) emailEl.textContent = email;
+  }
+
+  // Resend verification: sign in temporarily then send
+  var _lastRegEmail = '', _lastRegPass = '';
+  function resendVerificationEmail() {
+    var email = window._lastRegEmail;
+    var pass  = window._lastRegPass;
+    if (!email || !pass) { showToast('⚠️ لا يمكن إعادة الإرسال الآن — سجّل دخولك أولاً'); return; }
+    auth.signInWithEmailAndPassword(email, pass)
+      .then(function(c) {
+        return c.user.sendEmailVerification().then(function() {
+          auth.signOut();
+          showToast('📧 تم إعادة إرسال رابط التأكيد إلى ' + email);
+        });
+      })
+      .catch(function(e) { showToast('⚠️ ' + e.message); });
+  }
+
+  function resendVerificationByEmail() {
+    var email = window._pendingVerifyEmail;
+    if (!email) { showToast('⚠️ أدخل كلمة مرورك في صفحة تسجيل الدخول لإعادة الإرسال'); return; }
+    showToast('⏳ ليس بإمكاننا إعادة الإرسال بدون كلمة مرور. سجّل دخولك وسيُطلب منك التحقق تلقائياً.');
+  }
+
+  function setLoggedIn(user) {
+    currentUser = user;
+    document.getElementById('navCta').style.display = 'none';
+    document.getElementById('navUser').style.display = 'flex';
+    document.getElementById('navAvatar').textContent = user.initial;
+    document.getElementById('ddName').textContent = user.name;
+    document.getElementById('ddEmail').textContent = user.email || '';
+    var greeting = currentLang === 'ar' ? 'مرحباً، ' + user.name.split(' ')[0] : 'Hi, ' + user.name.split(' ')[0];
+    document.getElementById('navUserName').textContent = greeting;
+    var isAdmin = (user.email === ADMIN_EMAIL || user.isAdmin === true);
+    // Show/hide admin button in avatar dropdown
+    var adminBtn = document.getElementById('ddAdminBtn');
+    if (adminBtn) adminBtn.style.display = isAdmin ? 'flex' : 'none';
+    // Show/hide admin sidebar tab — only for admin
+    var adminTab = document.getElementById('dtab-admin');
+    if (adminTab) adminTab.style.display = isAdmin ? 'flex' : 'none';
+    // Clear personal settings fields to prevent data from previous account being visible
+    var fieldsToClear = ['settingsPhone', 'settingsWallet', 'settingsBio'];
+    fieldsToClear.forEach(function(id){
+      var el = document.getElementById(id);
+      if (el) el.value = '';
+    });
+    if (window._pendingCampaign) {
+      window._pendingCampaign = false;
+      setTimeout(function() { resetWizard(); document.getElementById('startModal').classList.add('active'); }, 400);
+    }
+  }
+
+  // ===================== CAMPAIGN WIZARD =====================
+  let currentStep = 1;
+
+  function openStartCampaign() {
+    if (!currentUser) {
+      // Show login first
+      closeModal('startModal');
+      openLogin();
+      // After login, open campaign
+      window._pendingCampaign = true;
+      return;
+    }
+    resetWizard();
+    document.getElementById('startModal').classList.add('active');
+  }
+
+  function resetWizard() {
+    currentStep = 1;
+    wizardData = { image: false };
+    // Reset all inputs
+    ['w_title','w_goal','w_desc','w_phone','w_wallet','w_email'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) { el.value = ''; el.classList.remove('error'); }
+    });
+    document.getElementById('w_duration').value = '';
+    document.getElementById('w_category').value = '';
+    document.querySelectorAll('.cat-pill').forEach(p => p.classList.remove('selected'));
+    document.querySelectorAll('.field-error').forEach(e => e.classList.remove('show'));
+    document.getElementById('uploadArea').classList.remove('has-file');
+    document.getElementById('uploadIcon').textContent = '📷';
+    document.getElementById('uploadText').textContent = 'اضغط لرفع صورة الحملة';
+    showStep(1);
+  }
+
+  function showStep(n) {
+    for (let i = 1; i <= 4; i++) {
+      const page = document.getElementById('wizStep' + i);
+      if (page) page.classList.remove('active');
+      const dot = document.getElementById('dot' + i);
+      const lbl = document.getElementById('lbl' + i);
+      if (dot) {
+        dot.classList.remove('active','done');
+        if (i < n) dot.classList.add('done'), dot.textContent = '✓';
+        else if (i === n) dot.classList.add('active'), dot.textContent = i;
+        else dot.textContent = i;
+      }
+      if (lbl) {
+        lbl.classList.remove('active');
+        if (i === n) lbl.classList.add('active');
+      }
+      if (i < 4) {
+        const line = document.getElementById('line' + i);
+        if (line) line.classList.toggle('done', i < n);
+      }
+    }
+    const current = document.getElementById('wizStep' + n);
+    if (current) current.classList.add('active');
+    currentStep = n;
+  }
+
+  function wizardNext(step) {
+    if (!validateStep(step)) return;
+    if (step < 4) showStep(step + 1);
+  }
+
+  function wizardBack(step) {
+    if (step > 1) showStep(step - 1);
+  }
+
+  function validateStep(step) {
+    let valid = true;
+
+    if (step === 1) {
+      const title = document.getElementById('w_title').value.trim();
+      if (title.length < 5) {
+        markError('w_title', 'err_title'); valid = false;
+      } else clearError('w_title', 'err_title');
+
+      const cat = document.getElementById('w_category').value;
+      if (!cat) {
+        showErr('err_category'); valid = false;
+      } else hideErr('err_category');
+
+      const goal = parseFloat(document.getElementById('w_goal').value);
+      if (!goal || goal < 100) {
+        markError('w_goal', 'err_goal'); valid = false;
+      } else clearError('w_goal', 'err_goal');
+    }
+
+    if (step === 2) {
+      const desc = document.getElementById('w_desc').value.trim();
+      if (desc.length < 30) {
+        markError('w_desc', 'err_desc'); valid = false;
+      } else clearError('w_desc', 'err_desc');
+
+      const dur = document.getElementById('w_duration').value;
+      if (!dur) {
+        document.getElementById('w_duration').classList.add('error');
+        showErr('err_duration'); valid = false;
+      } else {
+        document.getElementById('w_duration').classList.remove('error');
+        hideErr('err_duration');
+      }
+
+      const phone = document.getElementById('w_phone').value.trim().replace(/\s/g,'');
+      if (phone.length < 10) {
+        markError('w_phone', 'err_phone'); valid = false;
+      } else clearError('w_phone', 'err_phone');
+    }
+
+    if (step === 3) {
+      // Image is optional — skip validation, just proceed
+      valid = true;
+    }
+
+    if (step === 4) {
+      const wallet = document.getElementById('w_wallet').value.trim();
+      if (!wallet.startsWith('T') || wallet.length < 34) {
+        markError('w_wallet', 'err_wallet'); valid = false;
+      } else clearError('w_wallet', 'err_wallet');
+
+      const email = document.getElementById('w_email').value.trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        markError('w_email', 'err_email'); valid = false;
+      } else clearError('w_email', 'err_email');
+    }
+
+    if (!valid) {
+      // Shake effect
+      const page = document.getElementById('wizStep' + step);
+      page.style.animation = 'none';
+      setTimeout(() => { page.style.animation = ''; }, 10);
+    }
+
+    return valid;
+  }
+
+  function markError(inputId, errId) {
+    const el = document.getElementById(inputId);
+    if (el) el.classList.add('error');
+    showErr(errId);
+  }
+
+  function clearError(inputId, errId) {
+    const el = document.getElementById(inputId);
+    if (el) el.classList.remove('error');
+    hideErr(errId);
+  }
+
+  function showErr(id) {
+    const el = document.getElementById(id);
+    if (el) el.classList.add('show');
+  }
+
+  function hideErr(id) {
+    const el = document.getElementById(id);
+    if (el) el.classList.remove('show');
+  }
+
+  // Live validation on input
+  ['w_title','w_goal','w_desc','w_phone','w_wallet','w_email'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('input', () => el.classList.remove('error'));
+  });
+
+  function selectCat(el, cat) {
+    document.querySelectorAll('.cat-pill').forEach(p => p.classList.remove('selected'));
+    el.classList.add('selected');
+    document.getElementById('w_category').value = cat;
+    hideErr('err_category');
+  }
+
+  function handleUpload(input) {
+    if (!input.files || !input.files[0]) return;
+    var file = input.files[0];
+
+    if (file.size > 10 * 1024 * 1024) {
+      showToast('❌ حجم الصورة أكبر من 10 ميجابايت'); return;
+    }
+
+    // Show loading state
+    document.getElementById('uploadIcon').textContent = '⏳';
+    document.getElementById('uploadText').textContent = 'جاري ضغط الصورة...';
+
+    var reader = new FileReader();
+    reader.onload = function(ev) {
+      var img = new Image();
+      img.onload = function() {
+        // Compress: max 800px, JPEG quality steps to stay under 700KB base64
+        var MAX = 800;
+        var w = img.width, h = img.height;
+        if (w > MAX || h > MAX) {
+          if (w > h) { h = Math.round(h * MAX / w); w = MAX; }
+          else        { w = Math.round(w * MAX / h); h = MAX; }
+        }
+        var canvas = document.createElement('canvas');
+        canvas.width = w; canvas.height = h;
+        canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+
+        var b64 = canvas.toDataURL('image/jpeg', 0.7);
+        if (b64.length > 700000) b64 = canvas.toDataURL('image/jpeg', 0.5);
+        if (b64.length > 700000) b64 = canvas.toDataURL('image/jpeg', 0.35);
+
+        wizardData.imageBase64 = b64;
+        wizardData.image = true;
+
+        document.getElementById('uploadArea').classList.add('has-file');
+        document.getElementById('uploadIcon').textContent = '✅';
+        document.getElementById('uploadText').textContent = file.name;
+        hideErr('err_image');
+      };
+      img.onerror = function() { showToast('❌ تعذّر قراءة الصورة، جرّب صورة أخرى'); };
+      img.src = ev.target.result;
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function wizardSubmit() {
+    if (!validateStep(4)) return;
+    if (!currentUser) { showToast('يرجى تسجيل الدخول أولاً'); return; }
+
+    // Collect wizard data
+    var campaignData = {
+      title:       document.getElementById('w_title').value.trim(),
+      category:    document.getElementById('w_category').value,
+      goal:        document.getElementById('w_goal').value,
+      description: document.getElementById('w_desc').value.trim(),
+      duration:    document.getElementById('w_duration').value,
+      phone:       document.getElementById('w_phone').value.trim(),
+      wallet:      document.getElementById('w_wallet').value.trim(),
+      email:       document.getElementById('w_email').value.trim(),
+      imageBase64: wizardData.imageBase64 || null
+    };
+
+    // Save to Firestore
+    var submitBtn = document.querySelector('#wizStep4 .btn-wizard-next') || document.querySelector('#wizStep4 button[onclick*="wizardSubmit"]');
+    if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = '⏳ جارٍ الحفظ...'; }
+
+    saveCampaignToFirestore(campaignData, currentUser.uid, currentUser.email, currentUser.name)
+      .then(function(docRef) {
+        // ✅ Send confirmation notification to the user
+        sendUserNotification(currentUser.uid, {
+          type: 'campaign_submitted',
+          title: '📋 تم استلام حملتك!',
+          body: 'تم إرسال حملة "'+campaignData.title+'" للمراجعة. ستصلك إشعار بالنتيجة خلال 24-48 ساعة.'
+        });
+        // ✅ Notify admin of new pending campaign
+        db.collection('users').where('isAdmin','==',true).limit(1).get().then(function(snap){
+          snap.forEach(function(d){
+            sendUserNotification(d.id, {
+              type: 'new_campaign_pending',
+              title: '🔔 حملة جديدة تنتظر المراجعة',
+              body: (currentUser.name||currentUser.email) + ' أرسل حملة جديدة: "' + campaignData.title + '"'
+            });
+          });
+        }).catch(function(){});
+        // Show success
+        for (let i = 1; i <= 4; i++) {
+          const d = document.getElementById('dot' + i);
+          if (d) { d.classList.remove('active'); d.classList.add('done'); d.textContent = '✓'; }
+          if (i < 4) document.getElementById('line' + i).classList.add('done');
+        }
+        document.querySelectorAll('.wizard-steps-labels span').forEach(s => s.classList.remove('active'));
+        document.getElementById('wizStep4').classList.remove('active');
+        document.getElementById('wizSuccess').classList.add('active');
+        const title = campaignData.title.toLowerCase().replace(/\s+/g,'-').replace(/[^a-z0-9\u0600-\u06FF-]/g,'');
+        document.getElementById('campaignLink').textContent = 'givalo.com/c/' + title + '-' + docRef.id.substr(0,5);
+        showToast('✅ تم إرسال حملتك للمراجعة!');
+      })
+      .catch(function(err) {
+        if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = 'إرسال الحملة ✓'; }
+        showToast('❌ خطأ في الحفظ: ' + err.message);
+        console.error('Save campaign error:', err);
+      });
+  }
+
+  function copyCampaignLink() {
+    const text = document.getElementById('campaignLink').textContent;
+    navigator.clipboard.writeText(text).then(() => showToast('✅ تم نسخ الرابط!')).catch(() => showToast('📋 ' + text));
+  }
+
+  // ===================== DONATE =====================
+  function openDonate(title, goal) {
+    document.getElementById('modalTitle').textContent = 'تبرع: ' + title;
+    document.getElementById('donateModal').classList.add('active');
+  }
+
+  function selectAmount(btn, amount) {
+    document.querySelectorAll('.amount-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    if (amount > 0) {
+      document.getElementById('customAmount').value = amount;
+      updateDonateBtn(amount);
+    } else {
+      document.getElementById('customAmount').value = '';
+      document.getElementById('customAmount').focus();
+    }
+  }
+
+  function selectMethod(el) {
+    document.querySelectorAll('.pay-method').forEach(m => m.classList.remove('active'));
+    el.classList.add('active');
+  }
+
+  function updateDonateBtn(amount) {
+    const btn = document.getElementById('donateFinalBtn');
+    if (btn && amount) btn.textContent = `تبرع بـ $${amount} الآن ❤️`;
+  }
+
+  document.getElementById('customAmount').addEventListener('input', function() {
+    updateDonateBtn(this.value);
+  });
+
+  // ===================== UTILITIES =====================
+  function closeModal(id) {
+    document.getElementById(id).classList.remove('active');
+  }
+
+  document.querySelectorAll('.modal-overlay').forEach(overlay => {
+    overlay.addEventListener('click', function(e) {
+      if (e.target === this) this.classList.remove('active');
+    });
+  });
+
+  // Toast notification
+  function showToast(msg) {
+    const t = document.createElement('div');
+    t.textContent = msg;
+    t.style.cssText = 'position:fixed;bottom:30px;left:50%;transform:translateX(-50%);background:#132236;color:#fff;padding:14px 24px;border-radius:12px;font-family:Cairo,sans-serif;font-size:14px;font-weight:600;border:1px solid rgba(0,200,150,0.3);z-index:9999;animation:fadeUp 0.3s ease;box-shadow:0 8px 32px rgba(0,0,0,0.4)';
+    document.body.appendChild(t);
+    setTimeout(() => t.remove(), 3000);
+  }
+
+  // Progress bars animation
+  const observer = new IntersectionObserver((entries) => {
+    entries.forEach(entry => {
+      if (entry.isIntersecting) entry.target.style.width = entry.target.dataset.width;
+    });
+  });
+  document.querySelectorAll('.progress-fill').forEach(bar => {
+    const w = bar.style.width;
+    bar.dataset.width = w;
+    bar.style.width = '0%';
+    observer.observe(bar);
+  });
+</script>
+<!-- ===== CREATOR DASHBOARD ===== -->
+<div id="dashboardPage">
+  <div class="dash-wrap">
+
+    <!-- Sidebar -->
+    <div class="dash-sidebar">
+      <div class="dash-logo"><div class="logo" style="font-size:20px">Giva<span>lo</span></div></div>
+      <div class="dash-user-card">
+        <div class="dash-avatar-big" id="dashAvatarBig">م</div>
+        <div class="dash-user-name" id="dashUserName">محمد أحمد</div>
+        <div class="dash-user-email" id="dashUserEmail">mohammed@gmail.com</div>
+      </div>
+      <nav class="dash-nav">
+        <div class="dash-nav-item active" onclick="switchDashTab('overview')" id="dtab-overview">
+          <span class="dash-nav-icon">📊</span><span data-ar="نظرة عامة" data-en="Overview">نظرة عامة</span>
+        </div>
+        <div class="dash-nav-item" onclick="switchDashTab('campaigns')" id="dtab-campaigns">
+          <span class="dash-nav-icon">📋</span><span data-ar="حملاتي" data-en="My Campaigns">حملاتي</span>
+        </div>
+        <div class="dash-nav-item" onclick="switchDashTab('donors')" id="dtab-donors">
+          <span class="dash-nav-icon">❤️</span><span data-ar="المتبرعون" data-en="Donors">المتبرعون</span>
+        </div>
+        <div class="dash-nav-item" onclick="switchDashTab('withdraw')" id="dtab-withdraw">
+          <span class="dash-nav-icon">💸</span><span data-ar="السحب" data-en="Withdraw">السحب</span>
+        </div>
+        <div class="dash-nav-item" onclick="switchDashTab('notifications')" id="dtab-notifications">
+          <span class="dash-nav-icon">🔔</span><span data-ar="الإشعارات" data-en="Notifications">الإشعارات</span>
+          <span id="notifBadge" style="display:none;background:var(--red);color:#fff;border-radius:100px;font-size:10px;font-weight:700;padding:2px 7px;margin-right:auto"></span>
+        </div>
+        <div class="dash-nav-item" onclick="switchDashTab('settings')" id="dtab-settings">
+          <span class="dash-nav-icon">⚙️</span><span data-ar="الإعدادات" data-en="Settings">الإعدادات</span>
+        </div>
+        <div class="dash-nav-item" style="border-top:1px solid rgba(255,255,255,0.06); margin-top:auto; display:none" onclick="switchDashTab('admin')" id="dtab-admin">
+          <span class="dash-nav-icon">🛡️</span><span data-ar="لوحة الإدارة" data-en="Admin Panel">لوحة الإدارة</span>
+          <span class="admin-badge">ADMIN</span>
+        </div>
+      </nav>
+      <div style="padding:16px 24px; border-top:1px solid rgba(255,255,255,0.06)">
+        <div class="dash-nav-item" style="padding:10px 0; margin:0" onclick="closeDashboard()">
+          <span class="dash-nav-icon">🚪</span><span data-ar="العودة للموقع" data-en="Back to Site">العودة للموقع</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Main Content -->
+    <main class="dash-content">
+
+      <!-- TOP BAR (mobile) -->
+      <div style="display:flex; align-items:center; gap:14px; margin-bottom:24px">
+        <button onclick="closeDashboard()" style="background:rgba(255,255,255,0.07); border:none; color:var(--white); width:36px; height:36px; border-radius:50%; font-size:18px; cursor:pointer; flex-shrink:0;">←</button>
+        <div style="flex:1">
+          <div class="dash-title" id="dashPageTitle" data-ar="نظرة عامة" data-en="Overview">نظرة عامة</div>
+        </div>
+        <button class="btn-lang" onclick="toggleLang()" style="margin-left:auto">EN</button>
+        <button class="btn-primary" onclick="closeDashboard(); setTimeout(openStartCampaign,100)" data-ar="+ حملة جديدة" data-en="+ New Campaign">+ حملة جديدة</button>
+      </div>
+
+      <!-- ===== OVERVIEW PANEL ===== -->
+      <div class="dash-panel active" id="panel-overview">
+        <div class="stats-grid" id="overviewStatsGrid">
+          <div class="stat-card">
+            <div class="stat-card-icon">📋</div>
+            <div class="stat-card-val" id="ovStat_total">-</div>
+            <div class="stat-card-label">إجمالي حملاتي</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-card-icon">✅</div>
+            <div class="stat-card-val green" id="ovStat_active">-</div>
+            <div class="stat-card-label">حملات نشطة</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-card-icon">💰</div>
+            <div class="stat-card-val green" id="ovStat_raised">-</div>
+            <div class="stat-card-label">إجمالي التبرعات</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-card-icon">⏳</div>
+            <div class="stat-card-val" style="color:var(--gold)" id="ovStat_pending">-</div>
+            <div class="stat-card-label">قيد المراجعة</div>
+            <div class="stat-card-change" style="color:var(--gold)">⏱ 24-48 ساعة</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-card-icon">💸</div>
+            <div class="stat-card-val green" id="ovStat_net">-</div>
+            <div class="stat-card-label">صافي (بعد 5%)</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-card-icon">👥</div>
+            <div class="stat-card-val" id="ovStat_donors">-</div>
+            <div class="stat-card-label">إجمالي المتبرعين</div>
+          </div>
+        </div>
+        <!-- Recent Notifications -->
+        <div style="background:var(--navy-mid);border:1px solid rgba(255,255,255,0.06);border-radius:14px;overflow:hidden;margin-top:20px">
+          <div style="padding:16px 20px;border-bottom:1px solid rgba(255,255,255,0.06);font-size:14px;font-weight:700">🔔 آخر الإشعارات</div>
+          <div id="overviewNotifList"><div style="padding:20px;color:var(--gray);font-size:13px">لا توجد إشعارات بعد</div></div>
+        </div>
+      </div>
+
+            <!-- ===== MY CAMPAIGNS PANEL ===== -->
+      <div class="dash-panel" id="panel-campaigns">
+        <div style="text-align:center;padding:60px;color:var(--gray)">⏳ جاري تحميل حملاتك...</div>
+      </div>
+
+      <!-- ===== DONORS PANEL ===== -->
+      <div class="dash-panel" id="panel-donors">
+        <div style="text-align:center;padding:60px;color:var(--gray)">⏳ جاري تحميل المتبرعين...</div>
+      </div>
+
+      <!-- ===== WITHDRAW PANEL ===== -->
+      <div class="dash-panel" id="panel-withdraw">
+        <div style="text-align:center;padding:60px;color:var(--gray)">⏳ جاري تحميل بيانات السحب...</div>
+      </div>
+
+      <!-- ===== NOTIFICATIONS PANEL ===== -->
+      <div class="dash-panel" id="panel-notifications">
+        <div style="text-align:center;padding:60px;color:var(--gray)">⏳ جاري تحميل الإشعارات...</div>
+      </div>
+
+      <!-- ===== SETTINGS PANEL ===== -->
+      <div class="dash-panel" id="panel-settings">
+        <div style="font-size:18px;font-weight:800;margin-bottom:24px">&#x2699;&#xFE0F; الإعدادات الشخصية</div>
+        <div style="background:var(--navy-mid);border:1px solid rgba(255,255,255,0.07);border-radius:16px;padding:24px;margin-bottom:20px">
+          <div style="font-size:14px;font-weight:700;margin-bottom:18px;color:var(--green)">&#x1F464; معلومات الملف الشخصي</div>
+          <div class="input-group"><label>الاسم الكامل</label><input type="text" id="settingsName" placeholder="اسمك الكامل"></div>
+          <div class="input-group"><label>رقم الواتساب</label><input type="tel" id="settingsPhone" placeholder="+970 5XX XXX XXX"></div>
+          <div class="input-group">
+            <label>عنوان محفظة USDT الافتراضي (TRC-20)</label>
+            <input type="text" id="settingsWallet" placeholder="TXxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx">
+            <div style="font-size:11px;color:var(--gray);margin-top:4px">يُستخدم تلقائياً عند إنشاء حملة جديدة</div>
+          </div>
+          <div class="input-group">
+            <label>البيو / نبذة عنك</label>
+            <textarea id="settingsBio" placeholder="اكتب نبذة مختصرة عنك..." rows="3" style="width:100%;background:rgba(255,255,255,0.04);border:1.5px solid rgba(255,255,255,0.1);border-radius:10px;padding:12px 14px;color:#fff;font-family:Cairo,sans-serif;font-size:14px;resize:vertical"></textarea>
+          </div>
+          <button class="btn-primary" onclick="saveUserSettings()" style="width:100%;padding:14px;font-size:15px;margin-top:4px">&#x1F4BE; حفظ التغييرات</button>
+        </div>
+        <div style="background:var(--navy-mid);border:1px solid rgba(255,255,255,0.07);border-radius:16px;padding:24px;margin-bottom:20px">
+          <div style="font-size:14px;font-weight:700;margin-bottom:16px;color:var(--green)">&#x1F4E7; معلومات الحساب</div>
+          <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 0;border-bottom:1px solid rgba(255,255,255,0.06)">
+            <span style="font-size:13px;color:var(--gray)">البريد الإلكتروني</span>
+            <span style="font-size:13px;font-weight:600" id="settingsEmail">&#x2014;</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 0">
+            <span style="font-size:13px;color:var(--gray)">نوع الحساب</span>
+            <span style="font-size:13px;font-weight:600;color:var(--green)" id="settingsRole">مستخدم</span>
+          </div>
+        </div>
+        <div style="background:rgba(255,75,75,0.05);border:1px solid rgba(255,75,75,0.15);border-radius:16px;padding:24px">
+          <div style="font-size:14px;font-weight:700;margin-bottom:12px;color:var(--red)">&#x26A0;&#xFE0F; منطقة الخطر</div>
+          <div style="font-size:13px;color:var(--gray);margin-bottom:16px">تسجيل الخروج من حسابك</div>
+          <button onclick="logout()" style="background:var(--red);color:#fff;border:none;border-radius:10px;padding:12px 24px;font-family:Cairo,sans-serif;font-weight:700;font-size:14px;cursor:pointer;width:100%">&#x1F6AA; تسجيل الخروج</button>
+        </div>
+      </div>
+
+      <!-- ===== ADMIN PANEL ===== -->
+      <div class="dash-panel" id="panel-admin">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:20px;flex-wrap:wrap">
+          <span style="font-size:22px">🔐</span>
+          <div style="font-size:18px;font-weight:800">لوحة إدارة Givalo</div>
+        </div>
+        <!-- Admin Stats -->
+        <div class="stats-grid" style="margin-bottom:24px">
+          <div class="stat-card"><div class="stat-card-icon">⏳</div><div class="stat-card-val" style="color:var(--gold)" id="adminStat_pending">0</div><div class="stat-card-label">بانتظار المراجعة</div></div>
+          <div class="stat-card"><div class="stat-card-icon">✅</div><div class="stat-card-val green" id="adminStat_active">0</div><div class="stat-card-label">حملات نشطة</div></div>
+          <div class="stat-card"><div class="stat-card-icon">📋</div><div class="stat-card-val" id="adminStat_total">0</div><div class="stat-card-label">إجمالي الحملات</div></div>
+          <div class="stat-card"><div class="stat-card-icon">👥</div><div class="stat-card-val" id="adminStat_users">0</div><div class="stat-card-label">المستخدمون</div></div>
+        </div>
+        <!-- Admin Tabs -->
+        <div class="dash-tabs" style="margin-bottom:20px">
+          <button class="dash-tab active" id="atab-review" onclick="switchAdminTab('review')">🔍 مراجعة الحملات</button>
+          <button class="dash-tab" id="atab-users" onclick="switchAdminTab('users')">👥 المستخدمون</button>
+          <button class="dash-tab" id="atab-withdrawals" onclick="switchAdminTab('withdrawals')">💸 طلبات السحب</button>
+        </div>
+        <!-- Review Panel -->
+        <div class="dash-panel active" id="apanel-review">
+          <div style="text-align:center;padding:40px;color:var(--gray)">⏳ جاري تحميل الحملات...</div>
+        </div>
+        <!-- Users Panel -->
+        <div class="dash-panel" id="apanel-users">
+          <div style="text-align:center;padding:40px;color:var(--gray)">⏳ جاري تحميل المستخدمين...</div>
+        </div>
+        <!-- Withdrawals Panel -->
+        <div class="dash-panel" id="apanel-withdrawals">
+          <div style="text-align:center;padding:40px;color:var(--gray)">⏳ جاري تحميل طلبات السحب...</div>
+        </div>
+
+      </div><!-- end admin panel -->
+
+    </main>
+  </div>
+</div>
+
+<!-- ===== REJECT REASON MODAL ===== -->
+<div class="modal-overlay" id="rejectModal">
+  <div class="modal" style="max-width:420px">
+    <button class="modal-close" onclick="closeModal('rejectModal')">×</button>
+    <div style="font-size:32px;margin-bottom:10px">❌</div>
+    <h3 style="margin-bottom:6px">سبب الرفض</h3>
+    <p style="margin-bottom:16px">سيصل هذا السبب للمستخدم كإشعار في لوحته</p>
+    <div class="input-group">
+      <label>سبب الرفض</label>
+      <textarea id="rejectReasonText" placeholder="مثال: الحملة لا تستوفي معايير المنصة، يرجى إضافة مزيد من التفاصيل..." style="min-height:120px"></textarea>
+    </div>
+    <button class="btn-donate-now" id="rejectConfirmBtn" onclick="confirmReject()" style="background:var(--red);margin-top:8px">❌ تأكيد الرفض وإخطار المستخدم</button>
+  </div>
+</div>
+
+<script>
+  // ===== LANGUAGE SYSTEM =====
+  let currentLang = 'ar';
+
+  function toggleLang() {
+    currentLang = currentLang === 'ar' ? 'en' : 'ar';
+    applyLang();
+    document.querySelectorAll('#langBtn, #langBtn2').forEach(b => b.textContent = currentLang === 'ar' ? 'EN' : 'عر');
+  }
+
+  function applyLang() {
+    const isAr = currentLang === 'ar';
+    document.documentElement.lang = currentLang;
+    document.documentElement.dir = isAr ? 'rtl' : 'ltr';
+    document.querySelectorAll('[data-ar][data-en]').forEach(el => {
+      el.textContent = isAr ? el.dataset.ar : el.dataset.en;
+    });
+    // Update nav greeting dynamically if user is logged in
+    if (currentUser) {
+      const greeting = isAr ? 'مرحباً، ' + currentUser.name.split(' ')[0] : 'Hi, ' + currentUser.name.split(' ')[0];
+      document.getElementById('navUserName').textContent = greeting;
+    }
+    // Update page title
+    const titleEl = document.getElementById('dashPageTitle');
+    if (titleEl && titleEl.dataset.ar && titleEl.dataset.en) {
+      titleEl.textContent = isAr ? titleEl.dataset.ar : titleEl.dataset.en;
+    }
+  }
+
+  // ===== DASHBOARD =====
+  function openDashboard() {
+    if (!currentUser) { openLogin(); return; }
+    // Populate user info
+    document.getElementById('dashAvatarBig').textContent = currentUser.initial || currentUser.name[0].toUpperCase();
+    document.getElementById('dashUserName').textContent = currentUser.name;
+    document.getElementById('dashUserEmail').textContent = currentUser.email || '';
+    document.getElementById('dashboardPage').style.display = 'block';
+    document.body.style.overflow = 'hidden';
+    buildMiniChart();
+    switchDashTab('overview');
+  }
+
+  function closeDashboard() {
+    document.getElementById('dashboardPage').style.display = 'none';
+    document.body.style.overflow = '';
+  }
+
+  function switchDashTab(tab) {
+    // Protect admin tab from non-admin access
+    if (tab === 'admin' && (!currentUser || !currentUser.isAdmin)) {
+      showToast('⛔ غير مصرح لك بالوصول لهذه الصفحة');
+      return;
+    }
+    // Sidebar items
+    document.querySelectorAll('.dash-nav-item').forEach(i => i.classList.remove('active'));
+    const navItem = document.getElementById('dtab-' + tab);
+    if (navItem) navItem.classList.add('active');
+    // Panels
+    document.querySelectorAll('#dashboardPage .dash-panel').forEach(p => p.classList.remove('active'));
+    const panel = document.getElementById('panel-' + tab);
+    if (panel) panel.classList.add('active');
+    // Load settings data when opening settings tab
+    if (tab === 'settings') loadSettingsPanel();
+    // Title
+    const titles = {
+      overview: { ar: 'نظرة عامة', en: 'Overview' },
+      campaigns: { ar: 'حملاتي', en: 'My Campaigns' },
+      donors: { ar: 'المتبرعون', en: 'Donors' },
+      withdraw: { ar: 'السحب', en: 'Withdraw' },
+      notifications: { ar: 'الإشعارات', en: 'Notifications' },
+      settings: { ar: 'الإعدادات', en: 'Settings' },
+      admin: { ar: 'لوحة الإدارة', en: 'Admin Panel' }
+    };
+    const titleEl = document.getElementById('dashPageTitle');
+    if (titleEl && titles[tab]) {
+      titleEl.dataset.ar = titles[tab].ar;
+      titleEl.dataset.en = titles[tab].en;
+      titleEl.textContent = titles[tab][currentLang];
+    }
+  }
+
+  function buildMiniChart() {
+    const vals = [320, 180, 540, 290, 670, 410, 830];
+    const days = ['الأحد','الإثنين','الثلاثاء','الأربعاء','الخميس','الجمعة','السبت'];
+    const enDays = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+    const max = Math.max(...vals);
+    const chart = document.getElementById('miniChart');
+    const labels = document.getElementById('chartLabels');
+    if (!chart) return;
+    chart.innerHTML = vals.map((v,i) => `<div class="mini-bar" style="height:${Math.round(v/max*100)}%" title="$${v}" data-ar="${days[i]}" data-en="${enDays[i]}"></div>`).join('');
+    labels.innerHTML = days.map((d,i) => `<span data-ar="${d}" data-en="${enDays[i]}">${currentLang==='ar'?d:enDays[i]}</span>`).join('');
+  }
+
+  // ===== HELPERS =====
+  function escHtml(str) {
+    return String(str||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  }
+  function timeAgo(date) {
+    var diff = Math.floor((Date.now() - date.getTime()) / 1000);
+    if (diff < 60)    return 'منذ لحظات';
+    if (diff < 3600)  return 'منذ ' + Math.floor(diff/60) + ' دقيقة';
+    if (diff < 86400) return 'منذ ' + Math.floor(diff/3600) + ' ساعة';
+    if (diff < 604800)return 'منذ ' + Math.floor(diff/86400) + ' يوم';
+    return 'منذ ' + Math.floor(diff/604800) + ' أسبوع';
+  }
+  function fmtMoney(n) { return '$' + Number(n||0).toLocaleString(); }
+  function categoryEmoji(cat) {
+    var m = {'صحة':'🏥','health':'🏥','إسكان':'🏠','housing':'🏠','تعليم':'📚','education':'📚',
+             'طوارئ':'🚨','emergency':'🚨','بيئة':'🌱','environment':'🌱','أيتام':'🤲','orphans':'🤲'};
+    return m[cat] || '💚';
+  }
+
+  // ===== SEND USER NOTIFICATION =====
+  function sendUserNotification(uid, data) {
+    return db.collection('users').doc(uid).collection('notifications')
+      .add(Object.assign({ createdAt: firebase.firestore.FieldValue.serverTimestamp(), read: false }, data))
+      .catch(function(e){ console.warn('notif error', e); });
+  }
+
+  // ===== LOAD PUBLIC ACTIVE CAMPAIGNS =====
+  var _pubUnsub = null;
+  function loadPublicCampaigns() {
+    if (_pubUnsub) _pubUnsub();
+    var grid = document.getElementById('publicCampaignsGrid');
+    if (grid) grid.innerHTML = '<div style="text-align:center;padding:60px;color:var(--gray);grid-column:1/-1">⏳ جاري تحميل الحملات...</div>';
+
+    // Load active campaigns with fallback
+    db.collection('campaigns').where('status','==','active')
+      .get().then(function(activeSnap){
+        var list = [];
+        activeSnap.forEach(function(d){ list.push(Object.assign({id:d.id},d.data())); });
+        list.sort(function(a,b){
+          var ta=a.createdAt&&a.createdAt.toDate?a.createdAt.toDate().getTime():0;
+          var tb=b.createdAt&&b.createdAt.toDate?b.createdAt.toDate().getTime():0;
+          return tb-ta;
+        });
+        renderPublicCampaigns(list);
+        loadHeroStats();
+        // Set up real-time listener
+        _pubUnsub = db.collection('campaigns').where('status','==','active')
+          .onSnapshot(function(snap){
+            var list2=[];
+            snap.forEach(function(d){ list2.push(Object.assign({id:d.id},d.data())); });
+            list2.sort(function(a,b){
+              var ta=a.createdAt&&a.createdAt.toDate?a.createdAt.toDate().getTime():0;
+              var tb=b.createdAt&&b.createdAt.toDate?b.createdAt.toDate().getTime():0;
+              return tb-ta;
+            });
+            renderPublicCampaigns(list2);
+            loadHeroStats();
+          }, function(){});
+      }).catch(function(e){
+        console.warn('public campaigns error:', e);
+        if (grid) grid.innerHTML = '<div style="text-align:center;padding:60px;color:var(--gray);grid-column:1/-1"><div style="font-size:48px;margin-bottom:16px">🌱</div><div>تعذّر تحميل الحملات، يرجى تحديث الصفحة</div></div>';
+      });
+  }
+
+  function renderPublicCampaigns(campaigns) {
+    var grid = document.getElementById('publicCampaignsGrid');
+    if (!grid) return;
+    if (!campaigns.length) {
+      grid.innerHTML = '<div style="text-align:center;padding:60px;color:var(--gray);grid-column:1/-1"><div style="font-size:48px;margin-bottom:16px">🌱</div><div>لا توجد حملات نشطة حالياً</div></div>';
+      return;
+    }
+    grid.innerHTML = campaigns.map(function(c){
+      var pct = c.goal > 0 ? Math.min(100, Math.round(((c.raised||0)/c.goal)*100)) : 0;
+      var img = c.imageBase64
+        ? '<img src="'+c.imageBase64+'" style="width:100%;height:200px;object-fit:cover;border-radius:16px 16px 0 0">'
+        : '<div class="campaign-img">'+categoryEmoji(c.category)+'</div>';
+      return '<div class="campaign-card" onclick="openCampaignDetail(\''+c.id+'\')">'
+        + img
+        + '<div class="campaign-body">'
+          + '<span class="campaign-tag">'+escHtml(c.category||'')+'</span>'
+          + '<div class="campaign-title">'+escHtml(c.title||'')+'</div>'
+          + '<div class="campaign-desc">'+escHtml((c.description||'').substring(0,100))+'</div>'
+          + '<div class="progress-wrap">'
+            + '<div class="progress-bar"><div class="progress-fill" style="width:'+pct+'%"></div></div>'
+            + '<div class="progress-meta"><span class="raised">'+fmtMoney(c.raised)+' تم جمعها</span><span>'+pct+'% من '+fmtMoney(c.goal)+'</span></div>'
+          + '</div>'
+          + '<button class="donate-btn" onclick="event.stopPropagation();openCampaignDetail(\''+c.id+'\')">عرض الحملة</button>'
+        + '</div>'
+      + '</div>';
+    }).join('');
+  }
+
+  // ===== LOAD HERO STATS FROM FIRESTORE =====
+  function loadHeroStats() {
+    db.collection('campaigns').get().then(function(snap){
+      var totalRaised = 0, totalDonors = 0, activeCount = 0, allCount = 0;
+      snap.forEach(function(d){
+        var c = d.data();
+        allCount++;
+        if (c.status === 'active') {
+          totalRaised += c.raised||0;
+          totalDonors += c.donors||0;
+          activeCount++;
+        }
+      });
+      var rEl = document.getElementById('heroStatRaised');
+      var cEl = document.getElementById('heroStatCampaigns');
+      var dEl = document.getElementById('heroStatDonors');
+      var tEl = document.getElementById('heroStatTotal');
+      if (rEl) rEl.textContent = totalRaised >= 1000000 ? '$'+(totalRaised/1000000).toFixed(1)+'M' : totalRaised >= 1000 ? '$'+Math.round(totalRaised/1000)+'K' : '$'+totalRaised;
+      if (cEl) cEl.textContent = activeCount.toLocaleString();
+      if (dEl) dEl.textContent = totalDonors.toLocaleString();
+      if (tEl) tEl.textContent = allCount.toLocaleString();
+      // Also update the static stats in hero section
+      var heroRaised  = document.querySelector('[data-stat="raised"]');
+      var heroCamps   = document.querySelector('[data-stat="campaigns"]');
+      var heroDonors  = document.querySelector('[data-stat="donors"]');
+      if (heroRaised) heroRaised.textContent = totalRaised >= 1000000 ? (totalRaised/1000000).toFixed(1)+'M' : totalRaised >= 1000 ? Math.round(totalRaised/1000)+'K' : totalRaised;
+      if (heroCamps)  heroCamps.textContent  = activeCount;
+      if (heroDonors) heroDonors.textContent = totalDonors;
+    }).catch(function(e){ console.warn('heroStats',e); });
+  }
+
+  // ===== CAMPAIGN FULL PAGE =====
+  var _currentDetailId = null;
+  var _currentCampaignWallet = null;
+
+  function openCampaignDetail(campaignId) {
+    _currentDetailId = campaignId;
+    var page = document.getElementById('campaignPage');
+    page.style.display = 'block';
+    document.body.style.overflow = 'hidden';
+    // Reset content
+    document.getElementById('cpHeroImg').innerHTML = '<div style="color:var(--gray);font-size:16px;font-family:Cairo,sans-serif">&#x23F3; جاري التحميل...</div>';
+    document.getElementById('cpTitle').textContent = '';
+    document.getElementById('cpTag').textContent = '';
+    document.getElementById('cpStory').textContent = '';
+    document.getElementById('cpDonors').innerHTML = '';
+    document.getElementById('cpUpdates').innerHTML = '';
+    document.getElementById('cpRaised').textContent = '';
+    document.getElementById('cpGoalText').textContent = '';
+    document.getElementById('cpProgressBar').style.width = '0%';
+    document.getElementById('cpPercent').textContent = '';
+    document.getElementById('cpDonorsCount').textContent = '';
+    document.getElementById('cpDaysLeft').textContent = '';
+
+    db.collection('campaigns').doc(campaignId).get().then(function(doc){
+      if (!doc.exists) { closeCampaignPage(); showToast('الحملة غير موجودة'); return; }
+      var c = Object.assign({id:doc.id}, doc.data());
+      _currentCampaignWallet = c.wallet || '';
+      activeCampaign = { id: campaignId, title: c.title||'', wallet: c.wallet||'' };
+      var pct = c.goal > 0 ? Math.min(100, Math.round(((c.raised||0)/c.goal)*100)) : 0;
+      // Hero image
+      if (c.imageBase64) {
+        document.getElementById('cpHeroImg').innerHTML = '<img src="'+c.imageBase64+'" style="width:100%;height:100%;object-fit:cover">';
+      } else {
+        document.getElementById('cpHeroImg').innerHTML = '<div style="font-size:80px">'+categoryEmoji(c.category)+'</div>';
+      }
+      document.getElementById('cpTag').textContent = c.category || '';
+      document.getElementById('cpTitle').textContent = c.title || '';
+      var ownerName = c.ownerName || c.ownerEmail || 'صاحب الحملة';
+      document.getElementById('cpOwnerAvatar').textContent = ownerName[0].toUpperCase();
+      document.getElementById('cpOwnerName').textContent = ownerName;
+      var createdDate = c.createdAt&&c.createdAt.toDate ? timeAgo(c.createdAt.toDate()) : '';
+      document.getElementById('cpDate').textContent = createdDate;
+      document.getElementById('cpRaised').textContent = fmtMoney(c.raised||0);
+      document.getElementById('cpGoalText').textContent = 'الهدف: '+fmtMoney(c.goal);
+      document.getElementById('cpProgressBar').style.width = pct+'%';
+      document.getElementById('cpPercent').textContent = pct+'% مكتمل';
+      document.getElementById('cpDonorsCount').textContent = (c.donors||0)+' متبرع';
+      var msElapsed = c.createdAt&&c.createdAt.toDate ? Date.now()-c.createdAt.toDate().getTime() : 0;
+      var daysLeft = c.duration ? Math.max(0, c.duration - Math.floor(msElapsed/86400000)) : null;
+      document.getElementById('cpDaysLeft').textContent = daysLeft!==null ? daysLeft+' يوم متبقي' : '';
+      document.getElementById('cpStory').textContent = c.description || '';
+      document.getElementById('cpUpdates').innerHTML = '<div style="color:var(--gray);font-size:13px;padding:8px 0">لا توجد تحديثات بعد</div>';
+      // Donors
+      document.getElementById('cpDonors').innerHTML = '<div style="color:var(--gray);font-size:13px">&#x23F3; جاري تحميل المتبرعين...</div>';
+      db.collection('donations').where('campaignId','==',campaignId)
+        .limit(10).get().then(function(snap){
+          if (snap.empty) { document.getElementById('cpDonors').innerHTML='<div style="color:var(--gray);font-size:13px;padding:8px 0">لا توجد تبرعات بعد — كن أول المتبرعين!</div>'; return; }
+          var rows=[]; snap.forEach(function(d){ rows.push(d.data()); });
+          rows.sort(function(a,b){ var ta=a.createdAt&&a.createdAt.toDate?a.createdAt.toDate().getTime():0; var tb=b.createdAt&&b.createdAt.toDate?b.createdAt.toDate().getTime():0; return tb-ta; });
+          document.getElementById('cpDonors').innerHTML = rows.map(function(don){
+            var ago=don.createdAt&&don.createdAt.toDate?timeAgo(don.createdAt.toDate()):'';
+            return '<div style="display:flex;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid rgba(255,255,255,0.06)">'
+              +'<div style="width:36px;height:36px;border-radius:50%;background:linear-gradient(135deg,var(--green),var(--green-dark));display:flex;align-items:center;justify-content:center;font-size:14px;font-weight:700;color:var(--navy);flex-shrink:0">'+(don.donorName||'م')[0].toUpperCase()+'</div>'
+              +'<div style="flex:1"><div style="font-size:13px;font-weight:700">'+(don.donorName||'متبرع')+'</div><div style="font-size:11px;color:var(--gray)">'+ago+'</div></div>'
+              +'<div style="color:var(--green);font-weight:800;font-size:14px">'+fmtMoney(don.amount)+'</div>'
+              +'</div>';
+          }).join('');
+        }).catch(function(){ document.getElementById('cpDonors').innerHTML=''; });
+      db.collection('campaigns').doc(campaignId).update({views:firebase.firestore.FieldValue.increment(1)}).catch(function(){});
+    }).catch(function(e){ closeCampaignPage(); showToast('خطأ: '+e.message); });
+  }
+
+  function closeCampaignDetail() { closeCampaignPage(); }
+  function openCampaignPage(idx) { /* legacy */ }
+
+  // ===== DONATE FOR REAL CAMPAIGN =====
+  var _donatingCampaignId = null;
+  function openDonateForCampaign(campaignId, title, wallet) {
+    _donatingCampaignId = campaignId;
+    closeCampaignDetail();
+    document.getElementById('modalTitle').textContent = 'تبرع: ' + title;
+    document.getElementById('donateModal').classList.add('active');
+    // Show wallet info
+    var walletInfo = document.getElementById('donateWalletInfo');
+    if (!walletInfo) {
+      walletInfo = document.createElement('div');
+      walletInfo.id = 'donateWalletInfo';
+      walletInfo.style.cssText = 'background:rgba(0,200,150,0.06);border:1px solid rgba(0,200,150,0.15);border-radius:10px;padding:10px 14px;margin-bottom:12px;font-size:12px;color:var(--gray)';
+      document.getElementById('donateFinalBtn').before(walletInfo);
+    }
+    walletInfo.innerHTML = '💳 محفظة صاحب الحملة (USDT TRC-20):<br><span style="color:var(--green);font-size:11px;word-break:break-all">'+(wallet||'لم يُحدد')+'</span>';
+    // Wire up donate button
+    document.getElementById('donateFinalBtn').onclick = function(){ processDonation(campaignId, title); };
+  }
+
+  function processDonation(campaignId, campaignTitle) {
+    var amount = Number(document.getElementById('customAmount').value);
+    if (!amount || amount < 1) { showToast('⚠️ أدخل مبلغاً صحيحاً'); return; }
+    if (!currentUser) { showToast('⚠️ يجب تسجيل الدخول للتبرع'); closeModal('donateModal'); openLogin(); return; }
+
+    var btn = document.getElementById('donateFinalBtn');
+    btn.disabled = true; btn.textContent = '⏳ جاري المعالجة...';
+
+    var donorName = currentUser.name || currentUser.email.split('@')[0];
+    // Record donation
+    db.collection('donations').add({
+      campaignId: campaignId,
+      campaignTitle: campaignTitle,
+      donorId: currentUser.uid,
+      donorName: donorName,
+      donorEmail: currentUser.email,
+      amount: amount,
+      status: 'completed',
+      createdAt: firebase.firestore.FieldValue.serverTimestamp()
+    }).then(function(){
+      // Update campaign raised & donors count
+      return db.collection('campaigns').doc(campaignId).update({
+        raised: firebase.firestore.FieldValue.increment(amount),
+        donors: firebase.firestore.FieldValue.increment(1)
+      });
+    }).then(function(){
+      // Notify campaign owner
+      return db.collection('campaigns').doc(campaignId).get();
+    }).then(function(doc){
+      var c = doc.data();
+      if (c && c.ownerId) {
+        sendUserNotification(c.ownerId, {
+          type: 'new_donation',
+          title: '💰 تبرع جديد!',
+          body: donorName + ' تبرع بـ ' + fmtMoney(amount) + ' لحملة "' + campaignTitle + '"'
+        });
+      }
+      closeModal('donateModal');
+      showToast('✅ شكراً! تم تسجيل تبرعك بمبلغ ' + fmtMoney(amount));
+      btn.disabled = false; btn.textContent = 'تبرع الآن ❤️';
+    }).catch(function(e){
+      showToast('❌ خطأ: ' + e.message);
+      btn.disabled = false; btn.textContent = 'تبرع الآن ❤️';
+    });
+  }
+
+  // ===== RENDER USER DASHBOARD =====
+  function renderUserOverview(campaigns) {
+    var total = campaigns.length;
+    var active = campaigns.filter(function(c){ return c.status==='active'; }).length;
+    var pending = campaigns.filter(function(c){ return c.status==='pending'; }).length;
+    var totalRaised = campaigns.reduce(function(s,c){ return s+(c.raised||0); }, 0);
+    var totalDonors = campaigns.reduce(function(s,c){ return s+(c.donors||0); }, 0);
+    var net = totalRaised * 0.95;
+
+    function set(id, val) { var el=document.getElementById(id); if(el) el.textContent=val; }
+    set('ovStat_total', total);
+    set('ovStat_active', active);
+    set('ovStat_pending', pending);
+    set('ovStat_raised', fmtMoney(totalRaised));
+    set('ovStat_net', fmtMoney(Math.floor(net)));
+    set('ovStat_donors', totalDonors.toLocaleString());
+  }
+
+  // ===== RENDER MY CAMPAIGNS =====
+  function renderUserCampaignsDash(campaigns) {
+    var panel = document.getElementById('panel-campaigns');
+    if (!panel) return;
+
+    // Update overview stats
+    renderUserOverview(campaigns);
+
+    if (!campaigns.length) {
+      panel.innerHTML = '<div style="text-align:center;padding:60px;color:var(--gray)">'
+        + '<div style="font-size:48px;margin-bottom:16px">📋</div>'
+        + '<div style="font-size:16px;font-weight:700;margin-bottom:12px">لا توجد حملات بعد</div>'
+        + '<button class="btn-primary" onclick="closeDashboard();setTimeout(openStartCampaign,100)">+ أنشئ أول حملة</button>'
+        + '</div>';
+      return;
+    }
+
+    var header = '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;flex-wrap:wrap;gap:10px">'
+      + '<div style="font-size:16px;font-weight:700">جميع حملاتي ('+campaigns.length+')</div>'
+      + '<button class="btn-primary" onclick="closeDashboard();setTimeout(openStartCampaign,100)">+ إنشاء حملة جديدة</button>'
+      + '</div>';
+
+    var cards = campaigns.map(function(c){
+      var statusHtml='', progressHtml='', actionsHtml='';
+      var ago = c.createdAt&&c.createdAt.toDate ? timeAgo(c.createdAt.toDate()) : '';
+      var emoji = categoryEmoji(c.category);
+
+      if (c.status==='active') {
+        statusHtml = '<div class="dcc-status status-active">✅ <span>نشطة</span></div>';
+        var pct = c.goal ? Math.min(100,Math.round(((c.raised||0)/c.goal)*100)) : 0;
+        progressHtml = '<div class="dcc-progress">'
+          + '<div style="display:flex;justify-content:space-between;font-size:13px;margin-bottom:6px">'
+            + '<span style="color:var(--green);font-weight:700">'+fmtMoney(c.raised)+'</span>'
+            + '<span style="color:var(--gray)">من '+fmtMoney(c.goal)+' ('+pct+'%)</span>'
+          + '</div>'
+          + '<div class="progress-bar"><div class="progress-fill" style="width:'+pct+'%"></div></div>'
+          + '<div style="font-size:12px;color:var(--gray);margin-top:4px">'+(c.donors||0)+' متبرع</div>'
+          + '</div>';
+        actionsHtml = '<button class="btn-sm btn-sm-green" onclick="openCampaignDetail(\''+c.id+'\')">👁 عرض</button>'
+          + '<button class="btn-sm btn-sm-outline" onclick="copyLink(\''+c.id+'\')">🔗 نسخ الرابط</button>'
+          + (((c.raised||0)>0) ? '<button class="btn-sm btn-sm-outline" onclick="openWithdrawFor(\''+c.id+'\',\''+escHtml(c.title||'')+'\','+((c.raised||0)*0.95).toFixed(0)+',\''+escHtml(c.wallet||'')+'\')">💸 طلب سحب</button>' : '');
+      } else if (c.status==='pending') {
+        statusHtml = '<div class="dcc-status status-review">⏳ <span>قيد المراجعة</span></div>';
+        progressHtml = '<div style="background:rgba(255,184,48,0.06);border:1px solid rgba(255,184,48,0.15);border-radius:10px;padding:12px 14px;margin-bottom:12px">'
+          + '<div style="font-size:13px;color:var(--gold)">⏱ تتم مراجعة حملتك. عادةً 24-48 ساعة.</div>'
+          + '</div>';
+        actionsHtml = '<button class="btn-sm btn-sm-red" onclick="deletePendingCampaign(\''+c.id+'\')">🗑 حذف</button>';
+      } else if (c.status==='rejected') {
+        statusHtml = '<div class="dcc-status status-rejected">❌ <span>مرفوضة</span></div>';
+        progressHtml = '<div style="background:rgba(255,75,75,0.06);border:1px solid rgba(255,75,75,0.15);border-radius:10px;padding:12px 14px;margin-bottom:12px">'
+          + '<div style="font-size:13px;color:var(--red)">❌ سبب الرفض: '+escHtml(c.adminNote||'لم يُحدد')+'</div>'
+          + '</div>';
+        actionsHtml = '<button class="btn-sm btn-sm-outline" onclick="resubmitCampaign(\''+c.id+'\')">🔄 إعادة تقديم</button>'
+          + '<button class="btn-sm btn-sm-red" onclick="deletePendingCampaign(\''+c.id+'\')">🗑 حذف</button>';
+      }
+
+      return '<div class="dash-campaign-card" data-campaign-id="'+c.id+'">'
+        + '<div class="dcc-header">'
+          + '<div class="dcc-emoji">'+emoji+'</div>'
+          + '<div class="dcc-info">'
+            + '<div class="dcc-title">'+escHtml(c.title||'')+'</div>'
+            + '<div class="dcc-meta">'+escHtml(c.category||'')+' · '+ago+'</div>'
+          + '</div>'
+          + statusHtml
+        + '</div>'
+        + progressHtml
+        + (actionsHtml ? '<div class="dcc-actions">'+actionsHtml+'</div>' : '')
+        + '</div>';
+    }).join('');
+
+    panel.innerHTML = header + cards;
+  }
+
+  function copyLink(campaignId) {
+    var url = window.location.origin + window.location.pathname + '?c=' + campaignId;
+    navigator.clipboard.writeText(url).then(function(){ showToast('✅ تم نسخ رابط الحملة!'); }).catch(function(){ showToast('🔗 ' + url); });
+  }
+
+  function deletePendingCampaign(id) {
+    if (!confirm('هل أنت متأكد من حذف هذه الحملة؟')) return;
+    db.collection('campaigns').doc(id).delete()
+      .then(function(){ showToast('✅ تم حذف الحملة'); })
+      .catch(function(e){ showToast('❌ خطأ: '+e.message); });
+  }
+
+  function resubmitCampaign(id) {
+    db.collection('campaigns').doc(id).update({ status:'pending', adminNote:'', reviewedAt:null, updatedAt: firebase.firestore.FieldValue.serverTimestamp() })
+      .then(function(){ showToast('✅ تم إعادة تقديم الحملة للمراجعة'); })
+      .catch(function(e){ showToast('❌ خطأ: '+e.message); });
+  }
+
+  // ===== DONORS PANEL =====
+  var _donorsUnsub = null;
+  var _donorsPollTimer = null;
+
+  function loadUserDonors(uid, campaigns) {
+    if (_donorsUnsub) { _donorsUnsub(); _donorsUnsub = null; }
+    if (_donorsPollTimer) { clearInterval(_donorsPollTimer); _donorsPollTimer = null; }
+
+    var panel = document.getElementById('panel-donors');
+    if (!panel) return;
+
+    var myIds = campaigns.map(function(c){ return c.id; });
+    if (!myIds.length) {
+      panel.innerHTML = '<div style="text-align:center;padding:60px;color:var(--gray)"><div style="font-size:48px;margin-bottom:16px">&#x2764;&#xFE0F;</div><div style="font-size:16px;font-weight:700;margin-bottom:8px">لا توجد تبرعات بعد</div><div style="font-size:13px">ستظهر التبرعات هنا عند استقبالها</div></div>';
+      return;
+    }
+
+    // Use simple get() without orderBy to avoid Firestore index requirements
+    function fetchDonors() {
+      var chunk = myIds.slice(0, 10);
+      db.collection('donations').where('campaignId','in', chunk).limit(50)
+        .get().then(function(snap){
+          var donors = [];
+          snap.forEach(function(d){ donors.push(Object.assign({id:d.id}, d.data())); });
+          // Sort in JS instead of Firestore
+          donors.sort(function(a,b){
+            var ta = a.createdAt&&a.createdAt.toDate ? a.createdAt.toDate().getTime() : 0;
+            var tb = b.createdAt&&b.createdAt.toDate ? b.createdAt.toDate().getTime() : 0;
+            return tb - ta;
+          });
+          renderDonorsPanel(donors, campaigns);
+        }).catch(function(e){
+          console.warn('donors fetch error:', e);
+          var p = document.getElementById('panel-donors');
+          if (p) p.innerHTML = '<div style="text-align:center;padding:40px;color:var(--gray)">لا توجد تبرعات بعد</div>';
+        });
+    }
+
+    fetchDonors();
+    // Refresh every 30s for near-realtime feel
+    _donorsPollTimer = setInterval(function(){
+      if (!currentUser) { clearInterval(_donorsPollTimer); _donorsPollTimer = null; return; }
+      fetchDonors();
+    }, 30000);
+  }
+
+  function renderDonorsPanel(donors, campaigns) {
+    var panel = document.getElementById('panel-donors');
+    if (!panel) return;
+
+    var total = donors.reduce(function(s,d){ return s+(d.amount||0); }, 0);
+
+    var header = '<div style="margin-bottom:16px">'
+      + '<div style="font-size:14px;font-weight:700;margin-bottom:4px">قائمة المتبرعين</div>'
+      + '<div style="font-size:12px;color:var(--gray)">'+donors.length+' تبرع · إجمالي '+fmtMoney(total)+'</div>'
+      + '</div>';
+
+    if (!donors.length) {
+      panel.innerHTML = header + '<div style="text-align:center;padding:40px;color:var(--gray)">لا توجد تبرعات بعد</div>';
+      return;
+    }
+
+    var rows = donors.map(function(d){
+      var ago = d.createdAt&&d.createdAt.toDate ? timeAgo(d.createdAt.toDate()) : '';
+      return '<tr>'
+        + '<td>'+escHtml(d.donorName||'متبرع')+'</td>'
+        + '<td style="color:var(--green);font-weight:700">'+fmtMoney(d.amount)+'</td>'
+        + '<td>'+escHtml(d.campaignTitle||'')+'</td>'
+        + '<td style="color:var(--gray);font-size:12px">'+ago+'</td>'
+        + '<td><span class="dcc-status status-active" style="font-size:11px;padding:2px 8px">✅ مكتمل</span></td>'
+        + '</tr>';
+    }).join('');
+
+    panel.innerHTML = header
+      + '<div class="table-wrap"><table class="dash-table"><thead><tr>'
+        + '<th>المتبرع</th><th>المبلغ</th><th>الحملة</th><th>الوقت</th><th>الحالة</th>'
+      + '</tr></thead><tbody>'+rows+'</tbody></table></div>'
+      + '<div style="text-align:center;margin-top:14px">'
+        + '<button class="btn-sm btn-sm-outline" onclick="exportDonorsCSV(window._lastDonors)">📥 تصدير CSV</button>'
+      + '</div>';
+
+    window._lastDonors = donors;
+  }
+
+  function exportDonorsCSV(donors) {
+    if (!donors||!donors.length) { showToast('لا توجد بيانات للتصدير'); return; }
+    var csv = 'المتبرع,المبلغ,الحملة,التاريخ\n'
+      + donors.map(function(d){
+          var dt = d.createdAt&&d.createdAt.toDate ? d.createdAt.toDate().toLocaleDateString('ar') : '';
+          return [d.donorName||'',d.amount||0,d.campaignTitle||'',dt].join(',');
+        }).join('\n');
+    var blob = new Blob(['\uFEFF'+csv], {type:'text/csv;charset=utf-8'});
+    var a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+    a.download = 'donors.csv'; a.click();
+  }
+
+  // ===== WITHDRAW PANEL =====
+  function openWithdrawFor(campaignId, title, netAmount, wallet) {
+    switchDashTab('withdraw');
+    renderWithdrawPanel(campaignId, title, netAmount, wallet);
+  }
+
+  function renderWithdrawPanel(campaignId, title, netAmount, wallet) {
+    var panel = document.getElementById('panel-withdraw');
+    if (!panel) return;
+    panel.innerHTML =
+      '<div style="font-size:16px;font-weight:800;margin-bottom:20px">💸 طلب سحب</div>'
+      + '<div class="stats-grid" style="margin-bottom:20px;max-width:500px">'
+        + '<div class="stat-card"><div style="font-size:12px;color:var(--gray);font-weight:700;margin-bottom:4px">المبلغ المتاح</div><div class="balance-big">'+fmtMoney(netAmount)+'</div><div style="font-size:12px;color:var(--gray)">بعد خصم 5% رسوم Givalo</div></div>'
+      + '</div>'
+      + '<div class="withdraw-box" style="max-width:500px">'
+        + '<div style="font-size:14px;font-weight:700;margin-bottom:12px">حملة: '+escHtml(title)+'</div>'
+        + '<div class="input-group"><label>المبلغ المراد سحبه ($)</label>'
+          + '<input type="number" id="withdrawAmount" value="'+Math.floor(netAmount)+'" max="'+Math.floor(netAmount)+'" min="1">'
+        + '</div>'
+        + '<div class="input-group"><label>عنوان محفظة USDT (TRC-20)</label>'
+          + '<input type="text" id="withdrawWallet" value="'+escHtml(wallet||'')+'" placeholder="T...">'
+        + '</div>'
+        + '<button class="btn-hero" style="width:100%;margin-top:8px" onclick="submitWithdraw(\''+campaignId+'\',\''+escHtml(title||'')+'\')">💸 تقديم طلب السحب</button>'
+      + '</div>'
+      + '<div id="withdrawHistoryArea" style="margin-top:24px"></div>';
+
+    // Load withdraw history for this campaign
+    db.collection('withdrawals').where('campaignId','==',campaignId)
+      .orderBy('createdAt','desc').limit(10)
+      .get().then(function(snap){
+        var rows = [];
+        snap.forEach(function(d){ rows.push(Object.assign({id:d.id},d.data())); });
+        if (!rows.length) return;
+        var hist = document.getElementById('withdrawHistoryArea');
+        if (!hist) return;
+        hist.innerHTML = '<div style="font-size:14px;font-weight:700;margin-bottom:12px">سجل السحوبات</div>'
+          + '<div class="table-wrap"><table class="dash-table"><thead><tr><th>المبلغ</th><th>المحفظة</th><th>الحالة</th><th>التاريخ</th></tr></thead><tbody>'
+          + rows.map(function(r){
+              var ago = r.createdAt&&r.createdAt.toDate ? timeAgo(r.createdAt.toDate()) : '';
+              var statusMap = {pending:'⏳ معلق', approved:'✅ مكتمل', rejected:'❌ مرفوض'};
+              return '<tr><td>'+fmtMoney(r.amount)+'</td><td style="font-size:11px;color:var(--gray)">'+escHtml((r.wallet||'').substring(0,16))+'...</td><td>'+escHtml(statusMap[r.status]||r.status||'')+'</td><td style="color:var(--gray);font-size:12px">'+ago+'</td></tr>';
+            }).join('')
+          + '</tbody></table></div>';
+      }).catch(function(){});
+  }
+
+  function renderWithdrawEmpty() {
+    var panel = document.getElementById('panel-withdraw');
+    if (!panel) return;
+    panel.innerHTML = '<div style="text-align:center;padding:60px;color:var(--gray)">'
+      + '<div style="font-size:48px;margin-bottom:16px">💸</div>'
+      + '<div style="font-size:16px;font-weight:700;margin-bottom:8px">لا يوجد رصيد متاح</div>'
+      + '<div style="font-size:13px">يمكنك السحب بعد قبول حملتك وتلقي تبرعات</div>'
+      + '</div>';
+  }
+
+  function submitWithdraw(campaignId, campaignTitle) {
+    var amount = Number(document.getElementById('withdrawAmount').value);
+    var wallet = document.getElementById('withdrawWallet').value.trim();
+    if (!amount||amount<1) { showToast('⚠️ أدخل مبلغاً صحيحاً'); return; }
+    if (!wallet) { showToast('⚠️ أدخل عنوان المحفظة'); return; }
+
+    db.collection('withdrawals').add({
+      campaignId: campaignId,
+      campaignTitle: campaignTitle,
+      userId: currentUser.uid,
+      ownerId: currentUser.uid,
+      ownerEmail: currentUser.email,
+      ownerName: currentUser.name||'',
+      amount: amount,
+      wallet: wallet,
+      status: 'pending',
+      createdAt: firebase.firestore.FieldValue.serverTimestamp()
+    }).then(function(){
+      showToast('✅ تم تقديم طلب السحب! سيتم المراجعة خلال 24-48 ساعة');
+      // ✅ Notify admin — look up admin UID from Firestore
+      db.collection('users').where('isAdmin','==',true).limit(1).get().then(function(snap){
+        snap.forEach(function(d){
+          sendUserNotification(d.id, {
+            type: 'withdrawal_request',
+            title: '💸 طلب سحب جديد',
+            body: (currentUser.name||currentUser.email) + ' طلب سحب ' + fmtMoney(amount) + ' من حملة "' + campaignTitle + '"'
+          });
+        });
+      }).catch(function(){});
+    }).catch(function(e){ showToast('❌ خطأ: '+e.message); });
+  }
+
+  // ===== NOTIFICATIONS =====
+  var _notifUnsub = null;
+  var _notifPollTimer = null;
+
+  function loadUserNotifications(uid) {
+    // Clean up previous listeners
+    if (_notifUnsub) { try { _notifUnsub(); } catch(e){} _notifUnsub = null; }
+    if (_notifPollTimer) { clearInterval(_notifPollTimer); _notifPollTimer = null; }
+
+    var ref = db.collection('users').doc(uid).collection('notifications');
+
+    // ✅ Real-time onSnapshot listener — fires instantly on any change
+    _notifUnsub = ref.orderBy('createdAt', 'desc').limit(30)
+      .onSnapshot(function(snap) {
+        var notifs = [];
+        snap.forEach(function(d){ notifs.push(Object.assign({id:d.id}, d.data())); });
+        renderNotifications(notifs);
+        renderOverviewNotifs(notifs.slice(0,5));
+        // Show browser/in-app toast for brand-new unread notifications
+        snap.docChanges().forEach(function(change) {
+          if (change.type === 'added') {
+            var n = change.doc.data();
+            if (!n.read && n.title) {
+              // Only show toast for docs added after initial load (createdAt within last 10s)
+              var ts = n.createdAt && n.createdAt.toDate ? n.createdAt.toDate().getTime() : 0;
+              if (Date.now() - ts < 10000) {
+                showToast('🔔 ' + n.title);
+              }
+            }
+          }
+        });
+      }, function(e) {
+        console.warn('notifications snapshot error, falling back to polling:', e);
+        // Fallback: poll every 15s if onSnapshot fails (e.g. missing Firestore index)
+        function fetchAndRender() {
+          ref.limit(30).get().then(function(snap){
+            var notifs = [];
+            snap.forEach(function(d){ notifs.push(Object.assign({id:d.id}, d.data())); });
+            notifs.sort(function(a,b){
+              var ta = a.createdAt&&a.createdAt.toDate ? a.createdAt.toDate().getTime() : 0;
+              var tb = b.createdAt&&b.createdAt.toDate ? b.createdAt.toDate().getTime() : 0;
+              return tb - ta;
+            });
+            renderNotifications(notifs);
+            renderOverviewNotifs(notifs.slice(0,5));
+          }).catch(function(){});
+        }
+        fetchAndRender();
+        _notifPollTimer = setInterval(function(){
+          if (!currentUser) { clearInterval(_notifPollTimer); _notifPollTimer = null; return; }
+          fetchAndRender();
+        }, 15000);
+      });
+  }
+  function renderNotifications(notifs) {
+    var panel = document.getElementById('panel-notifications');
+    if (!panel) return;
+    var unread = notifs.filter(function(n){ return !n.read; }).length;
+
+    // Update tab badge (uses the static element with id="notifBadge")
+    var badge = document.getElementById('notifBadge');
+    if (badge) {
+      if (unread > 0) {
+        badge.textContent = unread;
+        badge.style.display = 'inline-block';
+      } else {
+        badge.textContent = '';
+        badge.style.display = 'none';
+      }
+    }
+
+    if (!notifs.length) {
+      panel.innerHTML = '<div style="text-align:center;padding:60px;color:var(--gray)"><div style="font-size:48px;margin-bottom:16px">🔔</div><div>لا توجد إشعارات بعد</div></div>';
+      return;
+    }
+
+    var header = '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px">'
+      + '<div style="font-size:14px;font-weight:700">الإشعارات'+(unread?' ('+unread+' جديد)':'')+'</div>'
+      + (unread ? '<button class="btn-sm btn-sm-outline" onclick="markAllNotifsRead()">قراءة الكل</button>' : '')
+      + '</div>';
+
+    var items = notifs.map(function(n){
+      var ago = n.createdAt&&n.createdAt.toDate ? timeAgo(n.createdAt.toDate()) : '';
+      return '<div class="notif-item" onclick="markNotifRead(\''+n.id+'\',this)" style="cursor:pointer">'
+        + '<div class="notif-dot'+(n.read?' read':'')+'"></div>'
+        + '<div style="flex:1">'
+          + '<div style="font-size:14px;font-weight:700">'+escHtml(n.title||'')+'</div>'
+          + '<div style="font-size:13px;color:var(--gray);margin-top:3px">'+escHtml(n.body||'')+'</div>'
+          + (ago?'<div style="font-size:11px;color:'+(n.read?'var(--gray)':'var(--green)')+';margin-top:5px">'+ago+'</div>':'')
+        + '</div>'
+        + '</div>';
+    }).join('');
+
+    panel.innerHTML = header
+      + '<div style="background:var(--navy-mid);border:1px solid rgba(255,255,255,0.06);border-radius:14px;overflow:hidden;padding:0 16px">'
+      + items + '</div>';
+  }
+
+  function renderOverviewNotifs(notifs) {
+    var el = document.getElementById('overviewNotifList');
+    if (!el) return;
+    if (!notifs.length) { el.innerHTML = '<div style="padding:16px;color:var(--gray);font-size:13px">لا توجد إشعارات بعد</div>'; return; }
+    el.innerHTML = notifs.map(function(n){
+      var ago = n.createdAt&&n.createdAt.toDate ? timeAgo(n.createdAt.toDate()) : '';
+      return '<div class="notif-item" style="padding:14px 16px">'
+        + '<div class="notif-dot'+(n.read?' read':'')+'"></div>'
+        + '<div><div style="font-size:13px;font-weight:600">'+escHtml(n.title||'')+'</div>'
+          + '<div style="font-size:11px;color:var(--gray);margin-top:3px">'+ago+'</div>'
+        + '</div></div>';
+    }).join('');
+  }
+
+  function markNotifRead(id, el) {
+    if (!currentUser) return;
+    var dot = el.querySelector('.notif-dot');
+    if (dot && !dot.classList.contains('read')) {
+      dot.classList.add('read');
+      db.collection('users').doc(currentUser.uid).collection('notifications').doc(id)
+        .update({read:true}).catch(function(){});
+    }
+  }
+
+  function markAllNotifsRead() {
+    if (!currentUser) return;
+    db.collection('users').doc(currentUser.uid).collection('notifications')
+      .where('read','==',false).get().then(function(snap){
+        var batch = db.batch();
+        snap.forEach(function(d){ batch.update(d.ref, {read:true}); });
+        return batch.commit();
+      }).then(function(){ showToast('✅ تم وضع علامة مقروء على كل الإشعارات'); })
+      .catch(function(e){ console.warn(e); });
+  }
+
+  // ===== USER SETTINGS =====
+  function loadSettingsPanel() {
+    if (!currentUser) return;
+
+    // Always clear fields first to prevent data from a previous account bleeding in
+    var nameEl   = document.getElementById('settingsName');
+    var phoneEl  = document.getElementById('settingsPhone');
+    var walletEl = document.getElementById('settingsWallet');
+    var bioEl    = document.getElementById('settingsBio');
+    var emailEl  = document.getElementById('settingsEmail');
+    var roleEl   = document.getElementById('settingsRole');
+
+    if (nameEl)   nameEl.value   = currentUser.name || '';
+    if (phoneEl)  phoneEl.value  = '';
+    if (walletEl) walletEl.value = '';
+    if (bioEl)    bioEl.value    = '';
+    if (emailEl)  emailEl.textContent = currentUser.email || '';
+    if (roleEl)   roleEl.textContent  = currentUser.isAdmin ? '🔐 مدير' : 'مستخدم';
+
+    // Load personal fields from this user's Firestore doc only
+    db.collection('users').doc(currentUser.uid).get().then(function(doc){
+      if (!doc.exists) return;
+      var data = doc.data();
+      // Re-fetch elements in case DOM changed
+      var ph  = document.getElementById('settingsPhone');
+      var wa  = document.getElementById('settingsWallet');
+      var bi  = document.getElementById('settingsBio');
+      var nm  = document.getElementById('settingsName');
+      // Only fill if the logged-in user hasn't changed while loading
+      if (ph  && data.phone)         ph.value  = data.phone;
+      if (wa  && data.defaultWallet) wa.value  = data.defaultWallet;
+      if (bi  && data.bio)           bi.value  = data.bio;
+      if (nm  && data.name)          nm.value  = data.name;
+    }).catch(function(e){ console.warn('load settings error:', e); });
+  }
+
+  function saveUserSettings() {
+    if (!currentUser || !currentUser.uid) { showToast('يرجى تسجيل الدخول أولاً'); return; }
+    var savedUid = currentUser.uid; // Capture UID at the moment of save
+    var name   = (document.getElementById('settingsName')   || {}).value || '';
+    var phone  = (document.getElementById('settingsPhone')  || {}).value || '';
+    var wallet = (document.getElementById('settingsWallet') || {}).value || '';
+    var bio    = (document.getElementById('settingsBio')    || {}).value || '';
+
+    if (!name.trim()) { showToast('⚠️ يرجى إدخال الاسم'); return; }
+
+    var btn = document.querySelector('#panel-settings .btn-primary');
+    if (btn) { btn.disabled=true; btn.textContent='⏳ جاري الحفظ...'; }
+
+    // CRITICAL: Always save to the UID captured at button-click time
+    db.collection('users').doc(savedUid).set({
+      name:          name.trim(),
+      phone:         phone.trim(),
+      defaultWallet: wallet.trim(),
+      bio:           bio.trim(),
+      updatedAt:     firebase.firestore.FieldValue.serverTimestamp()
+    }, { merge: true }).then(function(){
+      // Only update UI if the same user is still logged in
+      if (!currentUser || currentUser.uid !== savedUid) return;
+      currentUser.name = name.trim();
+      var navName = document.getElementById('navUserName');
+      if (navName) navName.textContent = (currentLang==='ar' ? 'مرحباً، ' : 'Hi, ') + name.trim().split(' ')[0];
+      var dashName = document.getElementById('dashUserName');
+      if (dashName) dashName.textContent = name.trim();
+      var bigAvatar = document.getElementById('dashAvatarBig');
+      if (bigAvatar) bigAvatar.textContent = name.trim()[0].toUpperCase();
+      var navAvatar = document.getElementById('navAvatar');
+      if (navAvatar) navAvatar.textContent = name.trim()[0].toUpperCase();
+      showToast('✅ تم حفظ الإعدادات بنجاح!');
+      if (btn) { btn.disabled=false; btn.textContent='💾 حفظ التغييرات'; }
+    }).catch(function(e){
+      showToast('❌ خطأ في الحفظ: ' + e.message);
+      if (btn) { btn.disabled=false; btn.textContent='💾 حفظ التغييرات'; }
+    });
+  }
+
+  // ===== ADMIN ACTIONS =====
+  var _pendingRejectCampaignId = null, _pendingRejectOwnerId = null;
+  var _pendingRejectCampaignTitle = null, _pendingRejectCard = null;
+
+  function adminAction(btn, type) {
+    var card = btn.closest('[data-campaign-id]');
+    if (!card) { showToast('⚠️ لا يوجد معرّف للحملة'); return; }
+    var campaignId = card.dataset.campaignId;
+    var title      = card.dataset.campaignTitle||'الحملة';
+    // ownerId from dataset is a fallback; we always fetch from Firestore to guarantee it
+    var ownerIdFromCard = card.dataset.ownerId || '';
+
+    if (type==='accept') {
+      card.querySelectorAll('.btn-sm').forEach(function(b){ b.disabled=true; });
+      card.style.opacity = '0.7';
+
+      // Fetch campaign first to guarantee ownerId
+      db.collection('campaigns').doc(campaignId).get().then(function(doc) {
+        var ownerId = (doc.exists && doc.data().ownerId) || ownerIdFromCard;
+        var campaignTitle = (doc.exists && doc.data().title) || title;
+        return db.collection('campaigns').doc(campaignId).update({
+          status:'active', adminNote:'',
+          reviewedAt: firebase.firestore.FieldValue.serverTimestamp(),
+          updatedAt:  firebase.firestore.FieldValue.serverTimestamp()
+        }).then(function(){
+          card.style.opacity = '0.5';
+          var statusEl = card.querySelector('.dcc-status');
+          if (statusEl) statusEl.innerHTML = '<span class="dcc-status status-active">✅ مقبولة</span>';
+          showToast('✅ تم قبول الحملة ونشرها');
+          // ✅ Always send notification using fetched ownerId
+          if (ownerId) {
+            sendUserNotification(ownerId, {
+              type:'campaign_approved',
+              title:'🎉 مبروك! تمت الموافقة على حملتك',
+              body:'تمت الموافقة على حملة "'+campaignTitle+'" وأصبحت نشطة الآن! يمكنك الآن مشاركتها وتلقي التبرعات.'
+            });
+          } else {
+            console.warn('adminAction accept: ownerId not found for campaign', campaignId);
+          }
+        });
+      }).catch(function(e){
+        card.style.opacity='1';
+        card.querySelectorAll('.btn-sm').forEach(function(b){b.disabled=false;});
+        showToast('❌ خطأ: '+e.message);
+      });
+
+    } else {
+      // Reject: fetch ownerId from Firestore too before showing modal
+      db.collection('campaigns').doc(campaignId).get().then(function(doc) {
+        _pendingRejectCampaignId = campaignId;
+        _pendingRejectOwnerId = (doc.exists && doc.data().ownerId) || ownerIdFromCard;
+        _pendingRejectCampaignTitle = (doc.exists && doc.data().title) || title;
+        _pendingRejectCard = card;
+        document.getElementById('rejectReasonText').value = '';
+        document.getElementById('rejectModal').classList.add('active');
+      }).catch(function() {
+        // Fallback if fetch fails
+        _pendingRejectCampaignId = campaignId;
+        _pendingRejectOwnerId = ownerIdFromCard;
+        _pendingRejectCampaignTitle = title;
+        _pendingRejectCard = card;
+        document.getElementById('rejectReasonText').value = '';
+        document.getElementById('rejectModal').classList.add('active');
+      });
+    }
+  }
+
+  function confirmReject() {
+    var reason = document.getElementById('rejectReasonText').value.trim();
+    if (!reason) { showToast('⚠️ اكتب سبب الرفض'); return; }
+    if (!_pendingRejectCampaignId) return;
+    var btn = document.getElementById('rejectConfirmBtn');
+    btn.disabled=true; btn.textContent='⏳ جاري...';
+
+    db.collection('campaigns').doc(_pendingRejectCampaignId).update({
+      status:'rejected', adminNote:reason,
+      reviewedAt: firebase.firestore.FieldValue.serverTimestamp(),
+      updatedAt:  firebase.firestore.FieldValue.serverTimestamp()
+    }).then(function(){
+      closeModal('rejectModal');
+      showToast('❌ تم رفض الحملة');
+      if (_pendingRejectCard) {
+        _pendingRejectCard.style.opacity='0.5';
+        var s=_pendingRejectCard.querySelector('.dcc-status');
+        if(s) s.innerHTML='<span class="dcc-status status-rejected">❌ مرفوضة</span>';
+        _pendingRejectCard.querySelectorAll('.btn-sm').forEach(function(b){b.disabled=true;});
+      }
+      if (_pendingRejectOwnerId) sendUserNotification(_pendingRejectOwnerId, {
+        type:'campaign_rejected',
+        title:'❌ تم رفض حملتك',
+        body:'تم رفض حملة "'+_pendingRejectCampaignTitle+'". السبب: '+reason
+      });
+      _pendingRejectCampaignId=null; _pendingRejectOwnerId=null;
+      _pendingRejectCampaignTitle=null; _pendingRejectCard=null;
+      btn.disabled=false; btn.textContent='❌ تأكيد الرفض';
+    }).catch(function(e){ showToast('❌ خطأ: '+e.message); btn.disabled=false; btn.textContent='❌ تأكيد الرفض'; });
+  }
+
+  // ===== RENDER ADMIN CAMPAIGNS =====
+  function renderAdminCampaigns(campaigns) {
+    var pending  = campaigns.filter(function(c){ return c.status==='pending'; });
+    var active   = campaigns.filter(function(c){ return c.status==='active'; });
+    var rejected = campaigns.filter(function(c){ return c.status==='rejected'; });
+
+    // Update admin stats
+    function setAdmin(id,v){ var el=document.getElementById(id); if(el) el.textContent=v; }
+    setAdmin('adminStat_pending', pending.length);
+    setAdmin('adminStat_active',  active.length);
+    setAdmin('adminStat_total',   campaigns.length);
+
+    var container = document.getElementById('apanel-review');
+    if (!container) return;
+
+    // Update tab label
+    var tab = document.getElementById('atab-review');
+    if (tab) tab.textContent = '🔍 مراجعة الحملات ('+pending.length+')';
+
+    function makeCard(c, showActions) {
+      var ago = c.createdAt&&c.createdAt.toDate ? timeAgo(c.createdAt.toDate()) : '';
+      var emoji = categoryEmoji(c.category);
+      var statusLabels = {pending:'⏳ جديدة', active:'✅ مقبولة', rejected:'❌ مرفوضة'};
+      var statusClasses= {pending:'status-review', active:'status-active', rejected:'status-rejected'};
+      var desc = (c.description||'').substring(0,120)+(c.description&&c.description.length>120?'...':'');
+      return '<div class="dash-campaign-card" style="border-color:rgba(255,184,48,0.2)" data-campaign-id="'+c.id+'" data-owner-id="'+(c.ownerId||'')+'" data-campaign-title="'+escHtml(c.title||'')+'">'
+        + '<div class="dcc-header">'
+          + '<div class="dcc-emoji">'+emoji+'</div>'
+          + '<div class="dcc-info">'
+            + '<div class="dcc-title">'+escHtml(c.title||'بدون عنوان')+'</div>'
+            + '<div class="dcc-meta">'+escHtml(c.ownerName||c.ownerEmail||'')+' · '+escHtml(c.category||'')+' · هدف: '+fmtMoney(c.goal)+' · '+ago+'</div>'
+          + '</div>'
+          + '<div class="dcc-status '+statusClasses[c.status]+'">'+statusLabels[c.status]+'</div>'
+        + '</div>'
+        + (desc ? '<div style="background:rgba(255,255,255,0.03);border-radius:10px;padding:12px;font-size:13px;color:var(--gray);margin-bottom:12px;line-height:1.7">'+escHtml(desc)+'</div>' : '')
+        + (showActions ? '<div class="dcc-actions">'
+          + '<button class="btn-sm btn-sm-green" onclick="adminAction(this,\'accept\')">✅ قبول</button>'
+          + '<button class="btn-sm btn-sm-red" onclick="adminAction(this,\'reject\')">❌ رفض</button>'
+          + '<button class="btn-sm btn-sm-outline" onclick="openCampaignDetail(\''+c.id+'\')">👁 معاينة</button>'
+          + '</div>' : '')
+        + '</div>';
+    }
+
+    if (!pending.length && !active.length && !rejected.length) {
+      container.innerHTML = '<div style="text-align:center;padding:48px;color:var(--gray)">✅ لا توجد حملات بعد</div>';
+      return;
+    }
+
+    var html = '';
+    if (pending.length) html += '<h4 style="margin-bottom:12px;color:var(--gold)">⏳ بانتظار المراجعة ('+pending.length+')</h4>' + pending.map(function(c){ return makeCard(c,true); }).join('');
+    if (active.length)  html += '<h4 style="margin:20px 0 12px;color:var(--green)">✅ مقبولة ('+active.length+')</h4>'  + active.map(function(c){ return makeCard(c,false); }).join('');
+    if (rejected.length)html += '<h4 style="margin:20px 0 12px;color:var(--red)">❌ مرفوضة ('+rejected.length+')</h4>' + rejected.map(function(c){ return makeCard(c,false); }).join('');
+
+    container.innerHTML = html;
+  }
+
+  // ===== RENDER ADMIN USERS =====
+  function loadAdminUsers() {
+    db.collection('users').orderBy('lastLogin','desc').limit(50).get().then(function(snap){
+      var users = [];
+      snap.forEach(function(d){ users.push(Object.assign({id:d.id},d.data())); });
+      renderAdminUsers(users);
+      var el=document.getElementById('adminStat_users'); if(el) el.textContent=users.length;
+    }).catch(function(){});
+  }
+
+  function renderAdminUsers(users) {
+    var panel = document.getElementById('apanel-users');
+    if (!panel) return;
+    if (!users.length) { panel.innerHTML='<div style="text-align:center;padding:40px;color:var(--gray)">لا يوجد مستخدمون</div>'; return; }
+    var rows = users.map(function(u){
+      var ago = u.lastLogin&&u.lastLogin.toDate ? timeAgo(u.lastLogin.toDate()) : '';
+      return '<tr>'
+        + '<td><div style="font-weight:700">'+escHtml(u.name||'')+'</div></td>'
+        + '<td style="font-size:12px;color:var(--gray)">'+escHtml(u.email||'')+'</td>'
+        + '<td style="color:var(--gray);font-size:12px">'+ago+'</td>'
+        + '<td>'+(u.isAdmin?'<span class="dcc-status status-active" style="font-size:11px;padding:2px 8px">🔐 أدمن</span>':'<span class="dcc-status" style="font-size:11px;padding:2px 8px;background:rgba(255,255,255,0.05);color:var(--gray)">مستخدم</span>')+'</td>'
+        + '</tr>';
+    }).join('');
+
+    panel.innerHTML = '<div class="table-wrap"><table class="dash-table"><thead><tr>'
+      + '<th>الاسم</th><th>البريد</th><th>آخر دخول</th><th>الدور</th>'
+      + '</tr></thead><tbody>'+rows+'</tbody></table></div>';
+  }
+
+  // ===== ADMIN WITHDRAWALS =====
+  function loadAdminWithdrawals() {
+    var panel = document.getElementById('apanel-withdrawals');
+    if (!panel) return;
+    db.collection('withdrawals').orderBy('createdAt','desc').limit(50).onSnapshot(function(snap){
+      var list=[];
+      snap.forEach(function(d){ list.push(Object.assign({id:d.id},d.data())); });
+      renderAdminWithdrawals(list);
+    }, function(){});
+  }
+
+  function renderAdminWithdrawals(list) {
+    var panel = document.getElementById('apanel-withdrawals');
+    if (!panel) return;
+    if (!list.length) { panel.innerHTML='<div style="text-align:center;padding:40px;color:var(--gray)">لا توجد طلبات سحب</div>'; return; }
+    var rows = list.map(function(r){
+      var ago = r.createdAt&&r.createdAt.toDate ? timeAgo(r.createdAt.toDate()) : '';
+      var statusMap = {pending:'⏳ معلق', approved:'✅ مكتمل', rejected:'❌ مرفوض'};
+      var actionBtn = r.status==='pending'
+        ? '<button class="btn-sm btn-sm-green" onclick="approveWithdrawal(\''+r.id+'\')">قبول</button>'
+          + ' <button class="btn-sm btn-sm-red" onclick="rejectWithdrawal(\''+r.id+'\')">رفض</button>'
+        : '<span style="color:var(--gray);font-size:12px">'+escHtml(statusMap[r.status]||r.status||'')+'</span>';
+      return '<tr>'
+        + '<td><div style="font-weight:700">'+escHtml(r.ownerName||r.ownerEmail||'')+'</div></td>'
+        + '<td style="color:var(--green);font-weight:700">'+fmtMoney(r.amount)+'</td>'
+        + '<td style="font-size:11px;color:var(--gray)">'+escHtml((r.wallet||'').substring(0,20))+'...</td>'
+        + '<td>'+escHtml(r.campaignTitle||'')+'</td>'
+        + '<td style="color:var(--gray);font-size:12px">'+ago+'</td>'
+        + '<td>'+actionBtn+'</td>'
+        + '</tr>';
+    }).join('');
+    panel.innerHTML = '<div class="table-wrap"><table class="dash-table"><thead><tr>'
+      + '<th>المستخدم</th><th>المبلغ</th><th>المحفظة</th><th>الحملة</th><th>الوقت</th><th>إجراء</th>'
+      + '</tr></thead><tbody>'+rows+'</tbody></table></div>';
+  }
+
+  function approveWithdrawal(id) {
+    // First fetch withdrawal doc to get ownerId and amount
+    db.collection('withdrawals').doc(id).get().then(function(doc) {
+      if (!doc.exists) { showToast('❌ طلب السحب غير موجود'); return; }
+      var w = doc.data();
+      return db.collection('withdrawals').doc(id).update({
+        status: 'approved',
+        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+      }).then(function() {
+        showToast('✅ تم قبول طلب السحب');
+        // ✅ Notify the user who requested withdrawal
+        if (w.ownerId) {
+          sendUserNotification(w.ownerId, {
+            type: 'withdrawal_approved',
+            title: '✅ تم قبول طلب السحب!',
+            body: 'تمت الموافقة على سحب ' + fmtMoney(w.amount) + ' من حملة "' + (w.campaignTitle||'') + '". سيصلك المبلغ خلال 24-48 ساعة.'
+          });
+        }
+      });
+    }).catch(function(e){ showToast('❌ '+e.message); });
+  }
+
+  function rejectWithdrawal(id) {
+    var reason = prompt('سبب رفض طلب السحب (اختياري):') || '';
+    db.collection('withdrawals').doc(id).get().then(function(doc) {
+      if (!doc.exists) { showToast('❌ طلب السحب غير موجود'); return; }
+      var w = doc.data();
+      return db.collection('withdrawals').doc(id).update({
+        status: 'rejected',
+        rejectReason: reason,
+        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+      }).then(function() {
+        showToast('❌ تم رفض طلب السحب');
+        // ✅ Notify the user who requested withdrawal
+        if (w.ownerId) {
+          sendUserNotification(w.ownerId, {
+            type: 'withdrawal_rejected',
+            title: '❌ تم رفض طلب السحب',
+            body: 'تم رفض طلب سحب ' + fmtMoney(w.amount) + ' من حملة "' + (w.campaignTitle||'') + '".' + (reason ? ' السبب: ' + reason : '')
+          });
+        }
+      });
+    }).catch(function(e){ showToast('❌ '+e.message); });
+  }
+
+  // ===== ADMIN TAB SWITCH =====
+  function switchAdminTab(tab) {
+    document.querySelectorAll('.dash-panel[id^="apanel-"]').forEach(function(p){ p.classList.remove('active'); });
+    document.querySelectorAll('[id^="atab-"]').forEach(function(b){ b.classList.remove('active'); });
+    var panel = document.getElementById('apanel-'+tab);
+    var btn   = document.getElementById('atab-'+tab);
+    if (panel) panel.classList.add('active');
+    if (btn)   btn.classList.add('active');
+    if (tab==='users') loadAdminUsers();
+    if (tab==='withdrawals') loadAdminWithdrawals();
+  }
+
+  // ===== FIRESTORE REAL-TIME LISTENERS =====
+  var _adminUnsub = null;
+  function loadCampaignsForAdmin(callback) {
+    if (_adminUnsub) _adminUnsub();
+    _adminUnsub = db.collection('campaigns').orderBy('createdAt','desc')
+      .onSnapshot(function(snap){
+        var list=[];
+        snap.forEach(function(d){ list.push(Object.assign({id:d.id},d.data())); });
+        callback(list);
+      }, function(e){
+        console.warn('admin snap error (fallback):', e);
+        db.collection('campaigns').get().then(function(snap){
+          var list=[];
+          snap.forEach(function(d){ list.push(Object.assign({id:d.id},d.data())); });
+          list.sort(function(a,b){
+            var ta=a.createdAt&&a.createdAt.toDate?a.createdAt.toDate().getTime():0;
+            var tb=b.createdAt&&b.createdAt.toDate?b.createdAt.toDate().getTime():0;
+            return tb-ta;
+          });
+          callback(list);
+        }).catch(function(e2){ console.error('admin fallback error:', e2); });
+      });
+  }
+
+  var _userCampaignsUnsub = null, _myLatestCampaigns = [];
+  function loadUserCampaigns(uid, callback) {
+    if (_userCampaignsUnsub) _userCampaignsUnsub();
+    _userCampaignsUnsub = db.collection('campaigns').where('ownerId','==',uid)
+      .orderBy('createdAt','desc')
+      .onSnapshot(function(snap){
+        var list=[];
+        snap.forEach(function(d){ list.push(Object.assign({id:d.id},d.data())); });
+        _myLatestCampaigns = list;
+        callback(list);
+      }, function(e){
+        console.warn('user camps snapshot error (trying fallback):', e);
+        // Fallback without orderBy in case composite index is missing
+        db.collection('campaigns').where('ownerId','==',uid)
+          .get().then(function(snap){
+            var list=[];
+            snap.forEach(function(d){ list.push(Object.assign({id:d.id},d.data())); });
+            list.sort(function(a,b){
+              var ta = a.createdAt&&a.createdAt.toDate ? a.createdAt.toDate().getTime() : 0;
+              var tb = b.createdAt&&b.createdAt.toDate ? b.createdAt.toDate().getTime() : 0;
+              return tb - ta;
+            });
+            _myLatestCampaigns = list;
+            callback(list);
+            // Set up simple polling every 30s as real-time fallback
+            if (!window._userCampsPolling) {
+              window._userCampsPolling = setInterval(function(){
+                db.collection('campaigns').where('ownerId','==',uid).get().then(function(snap){
+                  var list2=[];
+                  snap.forEach(function(d){ list2.push(Object.assign({id:d.id},d.data())); });
+                  list2.sort(function(a,b){
+                    var ta=a.createdAt&&a.createdAt.toDate?a.createdAt.toDate().getTime():0;
+                    var tb=b.createdAt&&b.createdAt.toDate?b.createdAt.toDate().getTime():0;
+                    return tb-ta;
+                  });
+                  _myLatestCampaigns = list2;
+                  callback(list2);
+                }).catch(function(){});
+              }, 30000);
+            }
+          }).catch(function(e2){ console.error('user camps fallback error:', e2); });
+      });
+  }
+
+  // ===== AUTH STATE =====
+  window.addEventListener('DOMContentLoaded', function() {
+    // Always load public campaigns
+    loadPublicCampaigns();
+
+    // Check URL for campaign direct link
+    var urlParams = new URLSearchParams(window.location.search);
+    var directCampaignId = urlParams.get('c');
+    if (directCampaignId) setTimeout(function(){ openCampaignDetail(directCampaignId); }, 800);
+
+    auth.onAuthStateChanged(function(fu) {
+      if (fu) {
+        var name = fu.displayName || fu.email.split('@')[0];
+        saveUserToFirestore(fu).catch(function(){});
+        var isAdmin = fu.email === ADMIN_EMAIL;
+        currentUser = { name:name, email:fu.email, uid:fu.uid, isAdmin:isAdmin };
+        setLoggedIn({ name:name, email:fu.email, initial:name[0].toUpperCase(), isAdmin:isAdmin, uid:fu.uid });
+
+        // Load user campaigns (real-time)
+        loadUserCampaigns(fu.uid, function(campaigns){
+          renderUserCampaignsDash(campaigns);
+          loadUserDonors(fu.uid, campaigns);
+          // Refresh withdraw panel
+          var activeWithBalance = campaigns.filter(function(c){ return c.status==='active' && (c.raised||0)>0; });
+          if (activeWithBalance.length) {
+            var c = activeWithBalance[0];
+            renderWithdrawPanel(c.id, c.title, Math.floor((c.raised||0)*0.95), c.wallet||'');
+          } else {
+            renderWithdrawEmpty();
+          }
+        });
+
+        // Load notifications (real-time)
+        loadUserNotifications(fu.uid);
+
+        // Admin: load all campaigns
+        if (isAdmin) {
+          loadCampaignsForAdmin(function(camps){ renderAdminCampaigns(camps); });
+        }
+
+      } else {
+        currentUser = null;
+        // Stop all Firestore listeners safely
+        if (typeof _userCampaignsUnsub === 'function') { try{_userCampaignsUnsub();}catch(e){} _userCampaignsUnsub=null; }
+        if (typeof _adminUnsub === 'function')         { try{_adminUnsub();}catch(e){}         _adminUnsub=null; }
+        if (typeof _notifUnsub === 'function')         { try{_notifUnsub();}catch(e){}         _notifUnsub=null; }
+        if (typeof _donorsUnsub === 'function')        { try{_donorsUnsub();}catch(e){}        _donorsUnsub=null; }
+        if (typeof _pubUnsub === 'function')           { try{_pubUnsub();}catch(e){}           _pubUnsub=null; }
+        // Stop all polling timers
+        if (window._notifPollTimer)  { clearInterval(window._notifPollTimer);  window._notifPollTimer=null; }
+        if (window._donorsPollTimer) { clearInterval(window._donorsPollTimer); window._donorsPollTimer=null; }
+        if (window._userCampsPolling){ clearInterval(window._userCampsPolling);window._userCampsPolling=null; }
+        // Reset UI
+        var navCta  = document.getElementById('navCta');
+        var navUser = document.getElementById('navUser');
+        if (navCta)  navCta.style.display  = 'flex';
+        if (navUser) navUser.style.display  = 'none';
+        // Close dashboard
+        var dash = document.getElementById('dashboardPage');
+        if (dash) dash.style.display = 'none';
+        document.body.style.overflow = '';
+      }
+    });
+  });
+
+
+</script>
+</body>
+</html>
